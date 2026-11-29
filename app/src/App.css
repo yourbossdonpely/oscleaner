@@ -1124,6 +1124,23 @@ tr.picked td {
   --bg2: #e0f2fe;
 }
 
+/* ---------- v0.9: performance + downloads themes ---------- */
+.theme-perf {
+  --accent: #dc2626;
+  --accent2: #ea580c;
+  --accent-rgb: 220, 38, 38;
+  --bg1: #fef2f2;
+  --bg2: #fee2e2;
+}
+
+.theme-downloads {
+  --accent: #0d9488;
+  --accent2: #14b8a6;
+  --accent-rgb: 13, 148, 136;
+  --bg1: #f0fdfa;
+  --bg2: #ccfbf1;
+}
+
 /* ---------- v0.6: monitors theme ---------- */
 .theme-monitors {
   --accent: #16a34a;

@@ -144,7 +144,38 @@ interface UpdateResult {
   message: string;
 }
 
-type View = "care" | "disk" | "clutter" | "monitors" | "orphans" | "sweep" | "drivers" | "appx" | "component" | "leftovers" | "updater" | "about";
+interface DownloadEntry {
+  name: string;
+  path: string;
+  size: number;
+  modified: number;
+  ageDays: number;
+  kind: string;
+}
+
+interface DownloadReport {
+  dir: string;
+  entries: DownloadEntry[];
+  totalBytes: number;
+  errors: number;
+  truncated: boolean;
+}
+
+interface StartupEntry {
+  id: string;
+  name: string;
+  command: string;
+  location: string;
+  enabled: boolean;
+  needsAdmin: boolean;
+}
+
+interface StartupReport {
+  entries: StartupEntry[];
+  note: string;
+}
+
+type View = "care" | "disk" | "clutter" | "monitors" | "orphans" | "sweep" | "drivers" | "appx" | "component" | "leftovers" | "updater" | "perf" | "downloads" | "about";
 
 function fmtBytes(n: number): string {
   if (!Number.isFinite(n) || n < 0) return "—";
@@ -193,6 +224,8 @@ const THEMES: Record<View, string> = {
   component: "theme-component",
   leftovers: "theme-leftovers",
   updater: "theme-updater",
+  perf: "theme-perf",
+  downloads: "theme-downloads",
   about: "theme-about",
 };
 
@@ -298,11 +331,13 @@ export default function App() {
           <NavBtn id="component" view={view} setView={setView} label="Component Store" icon="⬢" />
           <NavBtn id="leftovers" view={view} setView={setView} label="App Leftovers" icon="◧" />
           <NavBtn id="updater" view={view} setView={setView} label="App Updater" icon="⬆" />
+          <NavBtn id="perf" view={view} setView={setView} label="Performance" icon="⚡" />
+          <NavBtn id="downloads" view={view} setView={setView} label="Downloads" icon="⬇" />
           <div className="cap">APP</div>
           <NavBtn id="about" view={view} setView={setView} label="About" icon="ⓘ" />
         </nav>
         <div className="sidefoot">
-          <span>v0.8.0 · app updater</span>
+          <span>v0.9.0 · performance</span>
           <button className="themebtn" onClick={toggleDark} title="Toggle dark mode">
             {dark ? "☀" : "◐"}
           </button>
@@ -320,6 +355,8 @@ export default function App() {
         {view === "component" && <ComponentScreen />}
         {view === "leftovers" && <LeftoversScreen />}
         {view === "updater" && <UpdaterScreen />}
+        {view === "perf" && <PerfScreen />}
+        {view === "downloads" && <DownloadsScreen />}
         {view === "about" && <About />}
       </main>
       </div>
@@ -2929,6 +2966,485 @@ function UpdaterScreen() {
   );
 }
 
+function PerfScreen() {
+  const [report, setReport] = useState<StartupReport | null>(null);
+  const [sel, setSel] = useState<Set<string>>(new Set());
+  const [confirming, setConfirming] = useState<null | "disable" | "enable">(null);
+  const [rep, setRep] = useState<TrashReport | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [dns, setDns] = useState<TrashReport | null>(null);
+  const [dnsBusy, setDnsBusy] = useState(false);
+
+  async function runScan() {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    setRep(null);
+    setConfirming(null);
+    try {
+      setReport(await invoke<StartupReport>("scan_startup"));
+      setSel(new Set());
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function toggle(id: string) {
+    const c = new Set(sel);
+    if (c.has(id)) c.delete(id);
+    else c.add(id);
+    setSel(c);
+  }
+
+  const byId = new Map((report?.entries ?? []).map((e) => [e.id, e]));
+  const selEnabled = [...sel].filter((id) => byId.get(id)?.enabled);
+  const selDisabled = [...sel].filter((id) => !byId.get(id)?.enabled);
+
+  async function doApply(enable: boolean) {
+    const ids = enable ? selDisabled : selEnabled;
+    if (ids.length === 0 || busy) return;
+    setBusy(true);
+    try {
+      const r = await invoke<TrashReport>("set_startup_enabled", { ids, enabled: enable });
+      setRep(r);
+      setConfirming(null);
+      setSel(new Set());
+      setReport(await invoke<StartupReport>("scan_startup"));
+    } catch (e) {
+      setError(errText(e));
+      setConfirming(null);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function doFlushDns() {
+    if (dnsBusy) return;
+    setDnsBusy(true);
+    try {
+      setDns(await invoke<TrashReport>("flush_dns"));
+    } catch (e) {
+      setDns({
+        results: [{ path: "DNS cache", ok: false, error: errText(e) }],
+        trashed: 0,
+        failed: 1,
+      });
+    } finally {
+      setDnsBusy(false);
+    }
+  }
+
+  const confirmIds = confirming === "enable" ? selDisabled : selEnabled;
+
+  return (
+    <div>
+      <div className="topbar">
+        <div>
+          <h1>Performance</h1>
+          <p>Startup programs and quick maintenance tasks.</p>
+        </div>
+        <span className="vtag">v0.9</span>
+      </div>
+      <div className="card hero">
+        <div className="scanrow">
+          <button className="btn primary" onClick={() => void runScan()} disabled={busy}>
+            {busy && confirming === null ? "Scanning…" : "Scan startup programs"}
+          </button>
+        </div>
+        <p className="muted small">
+          Disabling moves the entry to a backup first — re-enable any time.
+          🔒 entries need admin rights.
+        </p>
+        {error !== "" && <div className="err">{error}</div>}
+      </div>
+      {report && (
+        <div className="card">
+          <h2>Startup programs ({report.entries.length})</h2>
+          <p className="muted small">{report.note}</p>
+          {report.entries.length === 0 ? (
+            <p className="muted">None found.</p>
+          ) : (
+            <table className="dtable">
+              <thead>
+                <tr>
+                  <th className="checkcol" />
+                  <th>Program</th>
+                  <th>Location</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {report.entries.slice(0, 200).map((e) => (
+                  <tr key={e.id} className={sel.has(e.id) ? "picked" : ""}>
+                    <td>
+                      <input
+                        type="checkbox"
+                        className="check"
+                        checked={sel.has(e.id)}
+                        onChange={() => toggle(e.id)}
+                        aria-label={`Select ${e.name}`}
+                      />
+                    </td>
+                    <td>
+                      <span className="fname" title={e.command || e.id}>
+                        {e.needsAdmin ? "🔒 " : ""}
+                        {e.name}
+                      </span>
+                      <div className="muted small" title={e.command}>
+                        {e.command.length > 80 ? e.command.slice(0, 80) + "…" : e.command}
+                      </div>
+                    </td>
+                    <td>
+                      <span className="muted small">{e.location}</span>
+                    </td>
+                    <td>
+                      {e.enabled ? (
+                        <span className="badge">on</span>
+                      ) : (
+                        <span className="badge warn">off</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          {!confirming && (selEnabled.length > 0 || selDisabled.length > 0) && (
+            <div className="btnrow">
+              {selEnabled.length > 0 && (
+                <button
+                  className="btn danger"
+                  onClick={() => {
+                    setRep(null);
+                    setConfirming("disable");
+                  }}
+                  disabled={busy}
+                >
+                  Disable ({selEnabled.length})
+                </button>
+              )}
+              {selDisabled.length > 0 && (
+                <button
+                  className="btn primary"
+                  onClick={() => {
+                    setRep(null);
+                    setConfirming("enable");
+                  }}
+                  disabled={busy}
+                >
+                  Re-enable ({selDisabled.length})
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+      {confirming && (
+        <div className="card">
+          <h2>
+            {confirming === "enable" ? "Re-enable" : "Disable"} {confirmIds.length}{" "}
+            {confirmIds.length === 1 ? "entry" : "entries"}?
+          </h2>
+          <p className="muted">
+            {confirming === "enable"
+              ? "Entries are restored from the OS Cleaner backup."
+              : "Entries are moved to the OS Cleaner backup first — nothing is lost."}
+          </p>
+          <div className="modallist">
+            {confirmIds.map((id) => (
+              <div key={id} className="modpath" title={id}>
+                {byId.get(id)?.name ?? id}
+              </div>
+            ))}
+          </div>
+          <div className="modalbtns">
+            <button className="btn" onClick={() => setConfirming(null)} disabled={busy}>
+              Cancel
+            </button>
+            <button
+              className={confirming === "enable" ? "btn primary" : "btn danger"}
+              onClick={() => void doApply(confirming === "enable")}
+              disabled={busy}
+            >
+              {busy
+                ? "Working…"
+                : confirming === "enable"
+                  ? `Re-enable ${confirmIds.length}`
+                  : `Disable ${confirmIds.length}`}
+            </button>
+          </div>
+        </div>
+      )}
+      {rep !== null && (
+        <div className="card">
+          <h2>{rep.failed === 0 ? "Done" : "Finished with errors"}</h2>
+          <div className="modallist">
+            {rep.results.map((r) => (
+              <div
+                key={r.path}
+                className={r.ok ? "modok" : "moderr"}
+                title={r.ok ? r.path : `${r.path} — ${r.error}`}
+              >
+                {r.ok ? "✓ " : "✗ "}
+                {r.path}
+                {r.ok ? "" : ` — ${r.error}`}
+              </div>
+            ))}
+          </div>
+          <div className="btnrow">
+            <button className="btn" onClick={() => setRep(null)}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+      <div className="card">
+        <h2>Quick tasks</h2>
+        <div className="scanrow">
+          <button className="btn" onClick={() => void doFlushDns()} disabled={dnsBusy}>
+            {dnsBusy ? "Flushing…" : "Flush DNS cache"}
+          </button>
+        </div>
+        {dns !== null && (
+          <div className="modallist">
+            {dns.results.map((r) => (
+              <div
+                key={r.path}
+                className={r.ok ? "modok" : "moderr"}
+                aria-label={r.ok ? "DNS flush succeeded" : "DNS flush failed"}
+              >
+                {r.ok ? "✓ " : "✗ "}
+                {r.path}
+                {r.error !== "" ? ` — ${r.error}` : ""}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function DownloadsScreen() {
+  const [report, setReport] = useState<DownloadReport | null>(null);
+  const [sel, setSel] = useState<Set<string>>(new Set());
+  const [filter, setFilter] = useState<"all" | "old" | "large" | "installers">("all");
+  const [confirming, setConfirming] = useState(false);
+  const [rep, setRep] = useState<TrashReport | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function runScan() {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    setRep(null);
+    setConfirming(false);
+    try {
+      setReport(await invoke<DownloadReport>("scan_downloads"));
+      setSel(new Set());
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function toggle(path: string) {
+    const c = new Set(sel);
+    if (c.has(path)) c.delete(path);
+    else c.add(path);
+    setSel(c);
+  }
+
+  const entries = report?.entries ?? [];
+  const shown = entries.filter((e) => {
+    if (filter === "old") return e.ageDays > 90;
+    if (filter === "large") return e.size > 100 * 1024 * 1024;
+    if (filter === "installers") return e.kind === "installer" || e.kind === "archive" || e.kind === "diskimage";
+    return true;
+  });
+  const oldCount = entries.filter((e) => e.ageDays > 90).length;
+  const instBytes = entries
+    .filter((e) => e.kind === "installer" || e.kind === "archive" || e.kind === "diskimage")
+    .reduce((a, e) => a + e.size, 0);
+  const selEntries = entries.filter((e) => sel.has(e.path));
+  const selBytes = selEntries.reduce((a, e) => a + e.size, 0);
+  const allChecked = shown.length > 0 && shown.every((e) => sel.has(e.path));
+
+  function toggleShown() {
+    const c = new Set(sel);
+    if (allChecked) for (const e of shown) c.delete(e.path);
+    else for (const e of shown) c.add(e.path);
+    setSel(c);
+  }
+
+  async function doTrash() {
+    const paths = [...sel];
+    if (paths.length === 0 || busy) return;
+    setBusy(true);
+    try {
+      const r = await invoke<TrashReport>("trash_delete", { paths });
+      setRep(r);
+      setConfirming(false);
+      setSel(new Set());
+      setReport(await invoke<DownloadReport>("scan_downloads"));
+    } catch (e) {
+      setError(errText(e));
+      setConfirming(false);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function closeModal() {
+    setConfirming(false);
+    setRep(null);
+    setSel(new Set());
+  }
+
+  function ageText(days: number): string {
+    if (days < 1) return "today";
+    if (days === 1) return "1 day";
+    if (days < 30) return `${days} days`;
+    if (days < 365) return `${Math.floor(days / 30)} mo`;
+    return `${Math.floor(days / 365)} yr`;
+  }
+
+  return (
+    <div>
+      <div className="topbar">
+        <div>
+          <h1>Downloads</h1>
+          <p>Stale installers and forgotten files in your Downloads folder.</p>
+        </div>
+        <span className="vtag">v0.9</span>
+      </div>
+      <div className="card hero">
+        <div className="scanrow">
+          <button className="btn primary" onClick={() => void runScan()} disabled={busy}>
+            {busy && !confirming ? "Scanning…" : "Scan Downloads"}
+          </button>
+          {report && (
+            <>
+              <span className="badge">
+                {fmtInt(report.entries.length)} files · {fmtBytes(report.totalBytes)}
+              </span>
+              <span className="badge warn">{oldCount} older than 90 days</span>
+              <span className="badge">{fmtBytes(instBytes)} installers</span>
+            </>
+          )}
+        </div>
+        <p className="muted small">
+          Removals go to the recycle bin first — recover anything from there.
+        </p>
+        {error !== "" && <div className="err">{error}</div>}
+      </div>
+      {report && report.entries.length === 0 && (
+        <div className="card note">Downloads is empty. 🎉</div>
+      )}
+      {report && report.entries.length > 0 && (
+        <div className="card">
+          <h2>Files ({shown.length})</h2>
+          <div className="btnrow">
+            <button className={filter === "all" ? "btn primary" : "btn"} onClick={() => setFilter("all")}>
+              All
+            </button>
+            <button className={filter === "old" ? "btn primary" : "btn"} onClick={() => setFilter("old")}>
+              Older than 90 days
+            </button>
+            <button className={filter === "large" ? "btn primary" : "btn"} onClick={() => setFilter("large")}>
+              Larger than 100 MB
+            </button>
+            <button className={filter === "installers" ? "btn primary" : "btn"} onClick={() => setFilter("installers")}>
+              Installers
+            </button>
+          </div>
+          <table className="dtable">
+            <thead>
+              <tr>
+                <th className="checkcol">
+                  <input
+                    type="checkbox"
+                    className="check"
+                    checked={allChecked}
+                    onChange={toggleShown}
+                    aria-label="Select shown files"
+                  />
+                </th>
+                <th>File</th>
+                <th>Size</th>
+                <th>Age</th>
+                <th>Kind</th>
+              </tr>
+            </thead>
+            <tbody>
+              {shown.slice(0, 200).map((e) => (
+                <tr key={e.path} className={sel.has(e.path) ? "picked" : ""}>
+                  <td>
+                    <input
+                      type="checkbox"
+                      className="check"
+                      checked={sel.has(e.path)}
+                      onChange={() => toggle(e.path)}
+                      aria-label={`Select ${e.name}`}
+                    />
+                  </td>
+                  <td>
+                    <span className="fname" title={e.path}>
+                      {e.name}
+                    </span>
+                  </td>
+                  <td>
+                    <span className="fname">{fmtBytes(e.size)}</span>
+                  </td>
+                  <td>
+                    <span className="muted small">{ageText(e.ageDays)}</span>
+                  </td>
+                  <td>
+                    <span className="muted small">{e.kind}</span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {report.truncated && (
+            <p className="muted small">Showing the first 2000 — refine with filters.</p>
+          )}
+          {!confirming && sel.size > 0 && (
+            <div className="btnrow">
+              <button
+                className="btn danger"
+                onClick={() => {
+                  setRep(null);
+                  setConfirming(true);
+                }}
+                disabled={busy}
+              >
+                Trash selected ({sel.size}, {fmtBytes(selBytes)})
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {confirming && (
+        <ConfirmModal
+          paths={[...sel]}
+          bytes={selBytes}
+          busy={busy}
+          report={rep}
+          action="trash"
+          onConfirm={() => void doTrash()}
+          onClose={closeModal}
+        />
+      )}
+    </div>
+  );
+}
+
 function About() {
   return (
     <div>
@@ -2941,11 +3457,11 @@ function About() {
       <div className="card about">
         <img src="/icon.png" alt="OS Cleaner" className="aboutlogo" />
         <h2>OS Cleaner</h2>
-        <p className="muted">by Don Pely · v0.8.0 · MIT License</p>
+        <p className="muted">by Don Pely · v0.9.0 · MIT License</p>
         <p>
-          A cross-platform system cleaner and disk analyzer. v0.8 updates
-          installed apps through winget on Windows and Homebrew on macOS,
-          only after you approve each one.
+          A cross-platform system cleaner and disk analyzer. v0.9 manages
+          startup programs with backup-first disable, flushes DNS, and
+          cleans Downloads with trash-first removal.
         </p>
         <button
           className="btn"

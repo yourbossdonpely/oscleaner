@@ -1915,6 +1915,808 @@ fn remove_leftover_keys(keys: Vec<String>) -> Result<TrashReport, String> {
     }
 }
 
+// ---- Downloads cleaner (v0.9) ----
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadEntry {
+    name: String,
+    path: String,
+    size: u64,
+    modified: u64,
+    age_days: u64,
+    kind: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadReport {
+    dir: String,
+    entries: Vec<DownloadEntry>,
+    total_bytes: u64,
+    errors: u64,
+    truncated: bool,
+}
+
+fn download_kind(file_name: &str) -> &'static str {
+    match file_name.to_lowercase().rsplit('.').next().unwrap_or("") {
+        "exe" | "msi" | "dmg" | "pkg" | "deb" | "rpm" | "appimage" | "apk" | "run" => "installer",
+        "iso" | "img" | "vhd" | "vhdx" => "diskimage",
+        "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "zst" | "cab" => "archive",
+        "mp4" | "mkv" | "mov" | "avi" | "webm" | "mp3" | "flac" | "wav" | "ogg" | "png" | "jpg"
+        | "jpeg" | "gif" | "webp" | "bmp" | "svg" => "media",
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "csv" | "epub" => {
+            "document"
+        }
+        _ => "other",
+    }
+}
+
+const DOWNLOADS_CAP: usize = 2000;
+
+fn home_dir() -> PathBuf {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
+fn scan_downloads_dir(dir: &Path) -> DownloadReport {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut entries = Vec::new();
+    let mut errors = 0u64;
+    let mut total_bytes = 0u64;
+    let mut truncated = false;
+    for entry in WalkDir::new(dir)
+        .min_depth(1)
+        .follow_links(false)
+        .into_iter()
+    {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => {
+                errors += 1;
+                continue;
+            }
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if entries.len() >= DOWNLOADS_CAP {
+            truncated = true;
+            break;
+        }
+        let md = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => {
+                errors += 1;
+                continue;
+            }
+        };
+        let modified = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let name = entry.file_name().to_string_lossy().into_owned();
+        total_bytes += md.len();
+        entries.push(DownloadEntry {
+            kind: download_kind(&name).to_string(),
+            name,
+            path: entry.path().to_string_lossy().into_owned(),
+            size: md.len(),
+            modified,
+            age_days: now.saturating_sub(modified) / 86400,
+        });
+    }
+    entries.sort_by(|a, b| b.size.cmp(&a.size));
+    DownloadReport {
+        dir: dir.to_string_lossy().into_owned(),
+        entries,
+        total_bytes,
+        errors,
+        truncated,
+    }
+}
+
+#[tauri::command]
+fn scan_downloads() -> Result<DownloadReport, String> {
+    let home = home_dir();
+    if home.as_os_str().is_empty() {
+        return Err("Cannot locate your home folder.".to_string());
+    }
+    let dir = home.join("Downloads");
+    if !dir.is_dir() {
+        return Err(format!("No Downloads folder at {}.", dir.display()));
+    }
+    Ok(scan_downloads_dir(&dir))
+}
+
+// ---- Performance tasks (v0.9): startup manager + DNS flush ----
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupEntry {
+    id: String,
+    name: String,
+    command: String,
+    location: String,
+    enabled: bool,
+    needs_admin: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupReport {
+    entries: Vec<StartupEntry>,
+    note: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct StartupBackup {
+    id: String,
+    name: String,
+    command: String,
+    location: String,
+    origin: String,
+    file: String,
+    value_data: String,
+    expand: bool,
+    needs_admin: bool,
+}
+
+fn os_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        std::env::var("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join("OSCleaner")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        home_dir()
+            .join("Library")
+            .join("Application Support")
+            .join("OSCleaner")
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        std::env::var("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| home_dir().join(".local").join("share"))
+            .join("os-cleaner")
+    }
+}
+
+fn startup_backup_dir() -> PathBuf {
+    os_data_dir().join("startup-disabled")
+}
+
+fn load_startup_manifest(dir: &Path) -> Vec<StartupBackup> {
+    let text = std::fs::read_to_string(dir.join("manifest.json")).unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn save_startup_manifest(dir: &Path, m: &[StartupBackup]) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create backup dir: {e}"))?;
+    let text = serde_json::to_string_pretty(m).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("manifest.json"), text)
+        .map_err(|e| format!("Cannot write manifest: {e}"))
+}
+
+/// (extension, id prefix) of startup files on this OS.
+fn startup_file_kind() -> (&'static str, &'static str) {
+    #[cfg(windows)]
+    {
+        ("lnk", "lnk")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        ("plist", "launchd")
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        ("desktop", "autostart")
+    }
+}
+
+/// (dir, location label, needs_admin). Nothing outside these dirs is touched.
+fn startup_file_dirs() -> Vec<(PathBuf, &'static str, bool)> {
+    #[cfg(windows)]
+    {
+        let mut v = Vec::new();
+        let tail = ["Microsoft", "Windows", "Start Menu", "Programs", "Startup"];
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let mut d = PathBuf::from(appdata);
+            d.extend(tail);
+            v.push((d, "Startup folder", false));
+        }
+        if let Ok(prog) = std::env::var("PROGRAMDATA") {
+            let mut d = PathBuf::from(prog);
+            d.extend(tail);
+            v.push((d, "Startup folder (all users)", true));
+        }
+        v
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            (
+                home_dir().join("Library").join("LaunchAgents"),
+                "LaunchAgents",
+                false,
+            ),
+            (
+                PathBuf::from("/Library/LaunchAgents"),
+                "LaunchAgents (all users)",
+                true,
+            ),
+        ]
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        vec![
+            (
+                home_dir().join(".config").join("autostart"),
+                "autostart",
+                false,
+            ),
+            (
+                PathBuf::from("/etc/xdg/autostart"),
+                "autostart (system)",
+                true,
+            ),
+        ]
+    }
+}
+
+fn scan_startup_dir(dir: &Path, location: &str, needs_admin: bool) -> Vec<StartupEntry> {
+    let (ext, prefix) = startup_file_kind();
+    let mut out = Vec::new();
+    let rd = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return out,
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let is_kind = p
+            .extension()
+            .and_then(|x| x.to_str())
+            .map(|x| x.eq_ignore_ascii_case(ext))
+            .unwrap_or(false);
+        if !is_kind {
+            continue;
+        }
+        let (name, command) = startup_file_detail(&p);
+        out.push(StartupEntry {
+            id: format!("{prefix}:{}", p.to_string_lossy()),
+            name,
+            command,
+            location: location.to_string(),
+            enabled: true,
+            needs_admin,
+        });
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+fn startup_file_detail(path: &Path) -> (String, String) {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("?")
+        .to_string();
+    #[cfg(windows)]
+    {
+        (stem, path.to_string_lossy().into_owned())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let (label, prog) = parse_launchd_plist(&text);
+        (label.unwrap_or(stem), prog.unwrap_or_default())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let (name, exec) = parse_desktop_file(&text);
+        (
+            name.unwrap_or(stem),
+            exec.unwrap_or_default(),
+        )
+    }
+}
+
+/// Minimal launchd plist read: Label + Program (or first ProgramArguments).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_launchd_plist(text: &str) -> (Option<String>, Option<String>) {
+    fn string_after(text: &str, key: &str) -> Option<String> {
+        let k = text.find(key)?;
+        let rest = &text[k + key.len()..];
+        let s = rest.find("<string>")?;
+        let e = rest[s..].find("</string>")?;
+        Some(rest[s + 8..s + e].to_string())
+    }
+    let label = string_after(text, "<key>Label</key>");
+    let prog = string_after(text, "<key>Program</key>").or_else(|| {
+        let k = text.find("<key>ProgramArguments</key>")?;
+        let arr = text[k..].find("<array>")?;
+        let rest = &text[k + arr..];
+        let s = rest.find("<string>")?;
+        let e = rest[s..].find("</string>")?;
+        // Only accept strings inside the array (before </array>).
+        let arr_end = rest.find("</array>")?;
+        if s > arr_end {
+            return None;
+        }
+        Some(rest[s + 8..s + e].to_string())
+    });
+    (label, prog)
+}
+
+/// Minimal .desktop read: first Name= and Exec= lines.
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+fn parse_desktop_file(text: &str) -> (Option<String>, Option<String>) {
+    let mut name = None;
+    let mut exec = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if name.is_none() && t.starts_with("Name=") && !t.starts_with("Name[") {
+            name = Some(t["Name=".len()..].trim().to_string());
+        } else if exec.is_none() && t.starts_with("Exec=") {
+            exec = Some(t["Exec=".len()..].trim().to_string());
+        }
+    }
+    (name, exec)
+}
+
+#[cfg(windows)]
+fn scan_run_key(
+    hive: winreg::HKEY,
+    hive_tag: &str,
+    needs_admin: bool,
+) -> Vec<StartupEntry> {
+    use winreg::RegKey;
+    const RUN: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+    let mut out = Vec::new();
+    let key = match RegKey::predef(hive).open_subkey(RUN) {
+        Ok(k) => k,
+        Err(_) => return out,
+    };
+    for name in key.enum_values().flatten().map(|(n, _)| n) {
+        let data: Result<String, _> = key.get_value(&name);
+        out.push(StartupEntry {
+            id: format!("run:{hive_tag}:{name}"),
+            name: name.clone(),
+            command: data.unwrap_or_else(|_| "(unreadable value)".to_string()),
+            location: format!("Registry {hive_tag} Run"),
+            enabled: true,
+            needs_admin,
+        });
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+/// Split `run:HKCU:name` (names may contain ':'). (hive_tag, name).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_run_id(id: &str) -> Result<(&str, &str), String> {
+    let rest = id
+        .strip_prefix("run:")
+        .ok_or_else(|| format!("Not a startup entry: {id}"))?;
+    let (hive, name) = rest
+        .split_once(':')
+        .ok_or_else(|| format!("Not a startup entry: {id}"))?;
+    if hive != "HKCU" && hive != "HKLM" {
+        return Err(format!("Not a startup entry: {id}"));
+    }
+    if name.is_empty() || name.contains('\\') {
+        return Err(format!("Refusing suspicious value name: {id}"));
+    }
+    Ok((hive, name))
+}
+
+fn path_inside(path: &Path, root: &Path) -> bool {
+    let canon = |p: &Path| {
+        std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    };
+    canon(path).starts_with(canon(root))
+}
+
+fn disable_startup_id(
+    id: &str,
+    backup_dir: &Path,
+    manifest: &mut Vec<StartupBackup>,
+) -> Result<String, String> {
+    disable_startup_id_in(id, backup_dir, manifest, &startup_file_dirs())
+}
+
+fn disable_startup_id_in(
+    id: &str,
+    backup_dir: &Path,
+    manifest: &mut Vec<StartupBackup>,
+    dirs: &[(PathBuf, &'static str, bool)],
+) -> Result<String, String> {
+    if manifest.iter().any(|b| b.id == id) {
+        return Err("Already disabled by OS Cleaner.".to_string());
+    }
+    let (_, prefix) = startup_file_kind();
+    if let Some(rest) = id.strip_prefix(&format!("{prefix}:")) {
+        let origin = PathBuf::from(rest);
+        let found = dirs
+            .iter()
+            .find(|(d, _, _)| path_inside(&origin, d))
+            .ok_or_else(|| format!("Refusing: outside the startup folders: {id}"))?;
+        if !origin.is_file() {
+            return Err("Entry is gone already.".to_string());
+        }
+        let (name, command) = startup_file_detail(&origin);
+        std::fs::create_dir_all(backup_dir)
+            .map_err(|e| format!("Cannot create backup dir: {e}"))?;
+        let fname = origin
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("entry");
+        let mut dest = backup_dir.join(fname);
+        let mut n = 1;
+        while dest.exists() {
+            n += 1;
+            dest = backup_dir.join(format!(
+                "{}-{n}.{}",
+                origin
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("entry"),
+                startup_file_kind().0
+            ));
+        }
+        std::fs::rename(&origin, &dest).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                "Needs admin rights — restart elevated and try again.".to_string()
+            } else {
+                format!("Cannot move to backup: {e}")
+            }
+        })?;
+        manifest.push(StartupBackup {
+            id: id.to_string(),
+            name: name.clone(),
+            command,
+            location: found.1.to_string(),
+            origin: origin.to_string_lossy().into_owned(),
+            file: dest
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string(),
+            value_data: String::new(),
+            expand: false,
+            needs_admin: found.2,
+        });
+        return Ok(name);
+    }
+    #[cfg(windows)]
+    {
+        if id.starts_with("run:") {
+            return disable_run_value(id, manifest);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if id.starts_with("run:") {
+            return Err("Registry entries: Windows only.".to_string());
+        }
+    }
+    Err(format!("Not a startup entry on this OS: {id}"))
+}
+
+#[cfg(windows)]
+fn disable_run_value(id: &str, manifest: &mut Vec<StartupBackup>) -> Result<String, String> {
+    use winreg::enums::*;
+    use winreg::RegKey;
+    const RUN: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+    let (hive_tag, name) = parse_run_id(id)?;
+    let hive = if hive_tag == "HKCU" {
+        HKEY_CURRENT_USER
+    } else {
+        HKEY_LOCAL_MACHINE
+    };
+    let key = RegKey::predef(hive)
+        .open_subkey_with_flags(RUN, KEY_READ | KEY_SET_VALUE)
+        .map_err(|e| format!("Cannot open Run key: {e}"))?;
+    let raw = key
+        .get_raw_value(name)
+        .map_err(|_| "Entry is gone already.".to_string())?;
+    if raw.vtype != REG_SZ && raw.vtype != REG_EXPAND_SZ {
+        return Err("Refusing: non-string value, cannot restore faithfully.".to_string());
+    }
+    let data = String::from_utf16_lossy(
+        &raw.bytes
+            .chunks(2)
+            .map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)]))
+            .collect::<Vec<u16>>(),
+    )
+    .trim_end_matches('\0')
+    .to_string();
+    // Backup first (in the manifest), then delete.
+    let entry = StartupBackup {
+        id: id.to_string(),
+        name: name.to_string(),
+        command: data.clone(),
+        location: format!("Registry {hive_tag} Run"),
+        origin: format!("{hive_tag}:{name}"),
+        file: "-".to_string(),
+        value_data: data,
+        expand: raw.vtype == REG_EXPAND_SZ,
+        needs_admin: hive_tag == "HKLM",
+    };
+    key.delete_value(name).map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("denied") || msg.contains("permission") {
+            "Needs admin rights — restart elevated and try again.".to_string()
+        } else {
+            format!("Cannot remove value: {msg}")
+        }
+    })?;
+    manifest.push(entry);
+    Ok(name.to_string())
+}
+
+fn restore_startup_id(
+    id: &str,
+    backup_dir: &Path,
+    manifest: &mut Vec<StartupBackup>,
+) -> Result<String, String> {
+    let pos = manifest
+        .iter()
+        .position(|b| b.id == id)
+        .ok_or_else(|| "No OS Cleaner backup for this entry.".to_string())?;
+    let b = manifest[pos].clone();
+    if b.file == "-" {
+        #[cfg(windows)]
+        {
+            restore_run_value(&b)?;
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &b;
+            return Err("Registry entries: Windows only.".to_string());
+        }
+    } else {
+        let origin = PathBuf::from(&b.origin);
+        if origin.exists() {
+            return Err("Already back at its location; backup kept.".to_string());
+        }
+        if let Some(parent) = origin.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::rename(backup_dir.join(&b.file), &origin).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                "Needs admin rights — restart elevated and try again.".to_string()
+            } else {
+                format!("Cannot restore: {e}")
+            }
+        })?;
+    }
+    manifest.remove(pos);
+    Ok(b.name)
+}
+
+#[cfg(windows)]
+fn restore_run_value(b: &StartupBackup) -> Result<(), String> {
+    use winreg::enums::*;
+    use winreg::RegKey;
+    use winreg::RegValue;
+    const RUN: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+    let (hive_tag, name) = parse_run_id(&b.id)?;
+    if b.origin != format!("{hive_tag}:{name}") {
+        return Err("Backup does not match this entry; refusing.".to_string());
+    }
+    let hive = if hive_tag == "HKCU" {
+        HKEY_CURRENT_USER
+    } else {
+        HKEY_LOCAL_MACHINE
+    };
+    let key = RegKey::predef(hive)
+        .open_subkey_with_flags(RUN, KEY_READ | KEY_SET_VALUE)
+        .map_err(|e| format!("Cannot open Run key: {e}"))?;
+    if key.get_raw_value(name).is_ok() {
+        return Err("Value already present; backup kept.".to_string());
+    }
+    let mut wide: Vec<u16> = b.value_data.encode_utf16().collect();
+    wide.push(0);
+    let mut bytes = Vec::with_capacity(wide.len() * 2);
+    for w in wide {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    key.set_raw_value(
+        name,
+        &RegValue {
+            bytes,
+            vtype: if b.expand { REG_EXPAND_SZ } else { REG_SZ },
+        },
+    )
+    .map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("denied") || msg.contains("permission") {
+            "Needs admin rights — restart elevated and try again.".to_string()
+        } else {
+            format!("Cannot restore value: {msg}")
+        }
+    })?;
+    Ok(())
+}
+
+#[tauri::command]
+fn scan_startup() -> Result<StartupReport, String> {
+    let mut entries = Vec::new();
+    for (dir, location, admin) in startup_file_dirs() {
+        entries.extend(scan_startup_dir(&dir, location, admin));
+    }
+    #[cfg(windows)]
+    {
+        use winreg::enums::*;
+        entries.extend(scan_run_key(HKEY_CURRENT_USER, "HKCU", false));
+        entries.extend(scan_run_key(HKEY_LOCAL_MACHINE, "HKLM", true));
+    }
+    for b in load_startup_manifest(&startup_backup_dir()) {
+        entries.push(StartupEntry {
+            id: b.id,
+            name: b.name,
+            command: b.command,
+            location: b.location,
+            enabled: false,
+            needs_admin: b.needs_admin,
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.enabled
+            .cmp(&a.enabled)
+            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    #[cfg(windows)]
+    let note = "HKLM entries and the all-users Startup folder need admin rights — restart elevated to change them.";
+    #[cfg(target_os = "macos")]
+    let note = "Disabling a login agent takes effect at your next login.";
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let note = "System autostart entries need root to change.";
+    Ok(StartupReport {
+        entries,
+        note: note.to_string(),
+    })
+}
+
+#[tauri::command]
+fn set_startup_enabled(ids: Vec<String>, enabled: bool) -> Result<TrashReport, String> {
+    if ids.is_empty() {
+        return Err("Nothing selected.".to_string());
+    }
+    let backup_dir = startup_backup_dir();
+    let mut manifest = load_startup_manifest(&backup_dir);
+    let mut results: Vec<TrashItem> = Vec::with_capacity(ids.len());
+    let (mut ok_n, mut fail_n) = (0u64, 0u64);
+    for id in ids.iter().take(200) {
+        let r = if enabled {
+            restore_startup_id(id, &backup_dir, &mut manifest)
+        } else {
+            disable_startup_id(id, &backup_dir, &mut manifest)
+        };
+        match r {
+            Ok(name) => {
+                ok_n += 1;
+                results.push(TrashItem {
+                    path: name,
+                    ok: true,
+                    error: String::new(),
+                });
+            }
+            Err(e) => {
+                fail_n += 1;
+                results.push(TrashItem {
+                    path: id.clone(),
+                    ok: false,
+                    error: e,
+                });
+            }
+        }
+    }
+    if let Err(e) = save_startup_manifest(&backup_dir, &manifest) {
+        results.push(TrashItem {
+            path: "manifest.json".to_string(),
+            ok: false,
+            error: format!("Backup list not saved ({e}); files were still moved — restore them by hand from the backup folder."),
+        });
+        fail_n += 1;
+    }
+    Ok(TrashReport {
+        results,
+        trashed: ok_n,
+        failed: fail_n,
+    })
+}
+
+fn single_task(name: &str, ok: bool, detail: String) -> TrashReport {
+    TrashReport {
+        results: vec![TrashItem {
+            path: name.to_string(),
+            ok,
+            error: detail,
+        }],
+        trashed: u64::from(ok),
+        failed: u64::from(!ok),
+    }
+}
+
+#[tauri::command]
+fn flush_dns() -> Result<TrashReport, String> {
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("ipconfig")
+            .args(["/flushdns"])
+            .output()
+            .map_err(|e| format!("ipconfig didn't run: {e}"))?;
+        let msg = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(single_task("DNS cache", out.status.success(), tail(&msg, 300)))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let a = std::process::Command::new("dscacheutil")
+            .args(["-flushcache"])
+            .output();
+        let b = std::process::Command::new("killall")
+            .args(["-HUP", "mDNSResponder"])
+            .output();
+        let ok = a.as_ref().map(|o| o.status.success()).unwrap_or(false)
+            && b.as_ref().map(|o| o.status.success()).unwrap_or(false);
+        Ok(single_task(
+            "DNS cache",
+            ok,
+            if ok {
+                "Resolver cache flushed.".to_string()
+            } else {
+                "One of the flush steps failed.".to_string()
+            },
+        ))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        for prog in ["resolvectl", "systemd-resolve"] {
+            let args: &[&str] = if prog == "resolvectl" {
+                &["flush-caches"]
+            } else {
+                &["--flush-caches"]
+            };
+            match std::process::Command::new(prog).args(args).output() {
+                Ok(o) => {
+                    let msg = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    );
+                    return Ok(single_task(
+                        "DNS cache",
+                        o.status.success(),
+                        tail(&msg, 300),
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{prog} didn't run: {e}")),
+            }
+        }
+        Err("No systemd resolver found; nothing to flush.".to_string())
+    }
+}
+
 // ---- App updater (v0.8): winget on Windows, Homebrew on macOS ----
 
 #[derive(Serialize, Clone)]
@@ -2334,7 +3136,11 @@ pub fn run() {
             scan_leftovers,
             remove_leftover_keys,
             scan_updates,
-            apply_updates
+            apply_updates,
+            scan_downloads,
+            scan_startup,
+            set_startup_enabled,
+            flush_dns
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -2742,5 +3548,131 @@ mod tests {
     fn brew_json_rejects_garbage() {
         assert!(parse_brew_outdated_json("not json").is_empty());
         assert!(parse_brew_outdated_json("{}").is_empty());
+    }
+
+    #[test]
+    fn download_kind_classifies() {
+        assert_eq!(download_kind("setup.exe"), "installer");
+        assert_eq!(download_kind("SETUP.EXE"), "installer");
+        assert_eq!(download_kind("app.dmg"), "installer");
+        assert_eq!(download_kind("pkg.deb"), "installer");
+        assert_eq!(download_kind("a.tar.gz"), "archive");
+        assert_eq!(download_kind("x.zip"), "archive");
+        assert_eq!(download_kind("w.iso"), "diskimage");
+        assert_eq!(download_kind("m.mp4"), "media");
+        assert_eq!(download_kind("p.jpg"), "media");
+        assert_eq!(download_kind("d.pdf"), "document");
+        assert_eq!(download_kind("noext"), "other");
+        assert_eq!(download_kind("weird.xyz"), "other");
+    }
+
+    #[test]
+    fn downloads_dir_scans_sorted() {
+        let dir = std::env::temp_dir().join(format!("oc-test-dl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.zip"), vec![1u8; 100]).unwrap();
+        fs::write(dir.join("sub").join("b.exe"), vec![2u8; 500]).unwrap();
+        let rep = scan_downloads_dir(&dir);
+        assert_eq!(rep.entries.len(), 2);
+        assert_eq!(rep.total_bytes, 600);
+        assert_eq!(rep.entries[0].name, "b.exe");
+        assert_eq!(rep.entries[0].kind, "installer");
+        assert_eq!(rep.entries[1].kind, "archive");
+        assert_eq!(rep.entries[0].age_days, 0);
+        assert!(!rep.truncated);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_file_parses() {
+        let (n, e) =
+            parse_desktop_file("[Desktop Entry]\nName=Foo App\nExec=/usr/bin/foo --x\n");
+        assert_eq!(n.as_deref(), Some("Foo App"));
+        assert_eq!(e.as_deref(), Some("/usr/bin/foo --x"));
+        let (n, e) = parse_desktop_file("nothing here\n");
+        assert!(n.is_none() && e.is_none());
+    }
+
+    #[test]
+    fn launchd_plist_parses() {
+        let with_prog = "<dict><key>Label</key><string>com.x.y</string><key>Program</key><string>/bin/y</string></dict>";
+        let (l, p) = parse_launchd_plist(with_prog);
+        assert_eq!(l.as_deref(), Some("com.x.y"));
+        assert_eq!(p.as_deref(), Some("/bin/y"));
+        let with_args = "<dict><key>Label</key><string>com.x.z</string><key>ProgramArguments</key><array><string>/bin/z</string><string>--a</string></array></dict>";
+        let (l, p) = parse_launchd_plist(with_args);
+        assert_eq!(l.as_deref(), Some("com.x.z"));
+        assert_eq!(p.as_deref(), Some("/bin/z"));
+        assert_eq!(parse_launchd_plist("garbage"), (None, None));
+    }
+
+    #[test]
+    fn run_id_parses_and_rejects() {
+        assert_eq!(parse_run_id("run:HKCU:Foo"), Ok(("HKCU", "Foo")));
+        assert_eq!(parse_run_id("run:HKLM:A:B"), Ok(("HKLM", "A:B")));
+        assert!(parse_run_id("run:HKCU:").is_err());
+        assert!(parse_run_id("run:HKCU:a\\b").is_err());
+        assert!(parse_run_id("run:XX:a").is_err());
+        assert!(parse_run_id("bogus:x").is_err());
+    }
+
+    #[test]
+    fn startup_dir_scan_filters_kind() {
+        let dir = std::env::temp_dir().join(format!("oc-test-sd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (ext, _) = startup_file_kind();
+        fs::write(dir.join(format!("b.{ext}")), b"x").unwrap();
+        fs::write(dir.join(format!("a.{ext}")), b"x").unwrap();
+        fs::write(dir.join("note.txt"), b"x").unwrap();
+        let entries = scan_startup_dir(&dir, "Loc", false);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b"]);
+        assert!(entries.iter().all(|e| e.enabled && !e.needs_admin));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_file_disable_restore_roundtrip() {
+        let base = std::env::temp_dir().join(format!("oc-test-su-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let startdir = base.join("startup");
+        let backup = base.join("backup");
+        fs::create_dir_all(&startdir).unwrap();
+        let (ext, prefix) = startup_file_kind();
+        let victim = startdir.join(format!("victim.{ext}"));
+        fs::write(&victim, b"dummy").unwrap();
+        let id = format!("{prefix}:{}", victim.to_string_lossy());
+        let dirs = vec![(startdir.clone(), "Test startup", false)];
+        let mut manifest = Vec::new();
+        // Outside the allowed root: refused.
+        let outside = base.join(format!("evil.{ext}"));
+        fs::write(&outside, b"x").unwrap();
+        let evil_id = format!("{prefix}:{}", outside.to_string_lossy());
+        assert!(disable_startup_id_in(&evil_id, &backup, &mut manifest, &dirs).is_err());
+        // Disable moves the file and records the manifest.
+        let name = disable_startup_id_in(&id, &backup, &mut manifest, &dirs).unwrap();
+        assert!(!victim.exists());
+        assert_eq!(manifest.len(), 1);
+        assert_eq!(manifest[0].origin, victim.to_string_lossy());
+        assert!(disable_startup_id_in(&id, &backup, &mut manifest, &dirs).is_err());
+        // The manifest survives a save/load cycle.
+        save_startup_manifest(&backup, &manifest).unwrap();
+        let loaded = load_startup_manifest(&backup);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, id);
+        // Restore puts it back and clears the manifest.
+        let back = restore_startup_id(&id, &backup, &mut manifest).unwrap();
+        assert_eq!(back, name);
+        assert!(victim.exists());
+        assert!(manifest.is_empty());
+        assert!(restore_startup_id(&id, &backup, &mut manifest).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn startup_commands_reject_empty() {
+        assert!(set_startup_enabled(Vec::new(), false).is_err());
     }
 }
