@@ -1,6 +1,6 @@
 [package]
 name = "os-cleaner"
-version = "0.6.0"
+version = "0.7.0"
 description = "OS Cleaner by Don Pely — cross-platform system cleaner and disk analyzer"
 authors = ["Don Pely"]
 edition = "2024"
@@ -26,9 +26,10 @@ jwalk = "0.8"
 blake3 = "1"
 trash = "5"
 sysinfo = "0.40"
+tauri-plugin-notification = "2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Devices_DeviceAndDriverInstallation"] }
 winreg = "0.5"
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
