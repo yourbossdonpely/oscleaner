@@ -973,7 +973,7 @@ pub struct DriverReport {
 fn parse_pnputil(text: &str) -> Vec<DriverEntry> {
     let mut out: Vec<DriverEntry> = Vec::new();
     let mut cur: HashMap<String, String> = HashMap::new();
-    let mut flush = |cur: &mut HashMap<String, String>, out: &mut Vec<DriverEntry>| {
+    let flush = |cur: &mut HashMap<String, String>, out: &mut Vec<DriverEntry>| {
         if let Some(published) = cur.remove("Published Name") {
             out.push(DriverEntry {
                 published,
@@ -1003,7 +1003,6 @@ fn parse_pnputil(text: &str) -> Vec<DriverEntry> {
 
 /// Compare dotted versions numerically ("32.0.15.1" > "31.9.0").
 fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
     let norm = |s: &str| {
         s.rsplit(',')
             .next()
@@ -1444,10 +1443,483 @@ fn system_stats() -> Result<SysStats, String> {
     })
 }
 
+// ---- Driver removal (Windows, active-driver guarded) ----
+
+/// Third-party packages currently bound to attached hardware (lowercase
+/// `oemNN.inf` names). Read-only: enumerates devices, resolves each
+/// device's driver key to its InfPath.
+#[cfg(windows)]
+fn active_driver_set() -> HashSet<String> {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+        SetupDiGetDeviceRegistryPropertyW, SP_DEVINFO_DATA,
+    };
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    const DIGCF_ALLCLASSES: u32 = 4;
+    const SPDRP_DRIVER: u32 = 9;
+    let mut out = HashSet::new();
+    let hdev = unsafe {
+        SetupDiGetClassDevsW(
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            DIGCF_ALLCLASSES,
+        )
+    };
+    // INVALID_HANDLE_VALUE: HDEVINFO is pointer-sized int in windows-sys.
+    if hdev == INVALID_HANDLE_VALUE as isize {
+        return out;
+    }
+    let mut index: u32 = 0;
+    loop {
+        let mut info: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
+        let ok = unsafe { SetupDiEnumDeviceInfo(hdev, index, &mut info as *mut _) };
+        if ok == 0 {
+            break;
+        }
+        index += 1;
+        let mut regtype: u32 = 0;
+        let mut needed: u32 = 0;
+        let mut buf = vec![0u16; 512];
+        let ok = unsafe {
+            SetupDiGetDeviceRegistryPropertyW(
+                hdev,
+                &info as *const _,
+                SPDRP_DRIVER,
+                &mut regtype,
+                buf.as_mut_ptr() as *mut u8,
+                (buf.len() * 2) as u32,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            continue;
+        }
+        let wlen = (needed as usize / 2).min(buf.len());
+        let key = String::from_utf16_lossy(&buf[..wlen])
+            .trim_end_matches('\0')
+            .to_string();
+        if key.is_empty() {
+            continue;
+        }
+        let subkey = format!(r"SYSTEM\CurrentControlSet\Control\Class\{key}");
+        if let Ok(hk) =
+            winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).open_subkey(&subkey)
+        {
+            if let Ok(inf) = hk.get_value::<String, _>("InfPath") {
+                if let Some(name) = Path::new(&inf).file_name().and_then(|s| s.to_str()) {
+                    out.insert(name.to_lowercase());
+                }
+            }
+        }
+    }
+    unsafe {
+        SetupDiDestroyDeviceInfoList(hdev);
+    }
+    out
+}
+
+fn validate_driver_name(name: &str, active: &HashSet<String>) -> Result<(), String> {
+    let lower = name.to_lowercase();
+    if !lower.starts_with("oem") || !lower.ends_with(".inf") {
+        return Err(format!("Refusing: not a third-party package: {name}"));
+    }
+    if !lower
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(format!("Refusing: unexpected package name: {name}"));
+    }
+    if active.contains(&lower) {
+        return Err(format!(
+            "{name} is in use by attached hardware and was skipped."
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn active_drivers() -> Result<Vec<String>, String> {
+    #[cfg(not(windows))]
+    {
+        return Err("Driver removal: Windows only.".to_string());
+    }
+    #[cfg(windows)]
+    {
+        let mut v: Vec<String> = active_driver_set().into_iter().collect();
+        v.sort();
+        Ok(v)
+    }
+}
+
+#[tauri::command]
+fn remove_drivers(published: Vec<String>) -> Result<TrashReport, String> {
+    if published.is_empty() {
+        return Err("Nothing selected.".to_string());
+    }
+    if published.len() > TRASH_CAP {
+        return Err(format!("Refusing: too many at once ({} max).", TRASH_CAP));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = published;
+        return Err("Driver removal: Windows only.".to_string());
+    }
+    #[cfg(windows)]
+    {
+        if !is_elevated() {
+            return Err("Administrator rights needed. Restart elevated first.".to_string());
+        }
+        // Fresh identity check at removal time, not scan time.
+        let active = active_driver_set();
+        let mut results: Vec<TrashItem> = Vec::with_capacity(published.len());
+        let mut trashed: u64 = 0;
+        let mut failed: u64 = 0;
+        for name in &published {
+            let mut error = String::new();
+            if let Err(reason) = validate_driver_name(name, &active) {
+                error = reason;
+            } else {
+                match std::process::Command::new("pnputil")
+                    .args(["/delete-driver", name, "/uninstall"])
+                    .output()
+                {
+                    Ok(o) if o.status.success() => {}
+                    Ok(o) => {
+                        error = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        if error.is_empty() {
+                            error = "Removal failed.".to_string();
+                        }
+                    }
+                    Err(e) => {
+                        error = e.to_string();
+                    }
+                }
+            }
+            if error.is_empty() {
+                results.push(TrashItem {
+                    path: name.clone(),
+                    ok: true,
+                    error: String::new(),
+                });
+                trashed += 1;
+            } else {
+                results.push(TrashItem {
+                    path: name.clone(),
+                    ok: false,
+                    error,
+                });
+                failed += 1;
+            }
+        }
+        Ok(TrashReport {
+            results,
+            trashed,
+            failed,
+        })
+    }
+}
+
+// ---- App leftovers (Windows) ----
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftoverEntry {
+    name: String,
+    path: String,
+    detail: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftoverReport {
+    broken: Vec<LeftoverEntry>,
+    candidates: Vec<LeftoverEntry>,
+}
+
+fn normalize_app_name(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+fn likely_leftover(dir_name: &str, age_days: u64, installed: &HashSet<String>) -> bool {
+    const GENERIC: &[&str] = &[
+        "cache", "caches", "temp", "tmp", "logs", "log", "data", "config", "configs",
+        "local", "roaming", "common", "shared", "microsoft", "windows", "system", "program",
+        "files", "apps", "packages",
+    ];
+    let n = normalize_app_name(dir_name);
+    if n.len() < 4 || GENERIC.contains(&n.as_str()) || age_days < 180 {
+        return false;
+    }
+    !installed
+        .iter()
+        .any(|a| a.contains(&n) || n.contains(a))
+}
+
+#[cfg(windows)]
+fn installed_app_names() -> HashSet<String> {
+    use winreg::enums::*;
+    use winreg::RegKey;
+    let mut out = HashSet::new();
+    for (hive, base) in [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+    ] {
+        let Ok(root) = RegKey::predef(hive).open_subkey(base) else {
+            continue;
+        };
+        for name in root.enum_keys().flatten() {
+            let Ok(sub) = root.open_subkey(&name) else {
+                continue;
+            };
+            if let Ok(dn) = sub.get_value::<String, _>("DisplayName") {
+                if !dn.is_empty() {
+                    out.insert(normalize_app_name(&dn));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn valid_uninstall_key(key: &str) -> bool {
+    // All-uppercase: compared against the uppercased key.
+    const BASES: &[&str] = &[
+        r"HKLM\SOFTWARE\MICROSOFT\WINDOWS\CURRENTVERSION\UNINSTALL",
+        r"HKLM\SOFTWARE\WOW6432NODE\MICROSOFT\WINDOWS\CURRENTVERSION\UNINSTALL",
+        r"HKCU\SOFTWARE\MICROSOFT\WINDOWS\CURRENTVERSION\UNINSTALL",
+    ];
+    if !key.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '\\' | '{' | '}' | '-' | '_' | '.' | ' ')
+    }) {
+        return false;
+    }
+    let upper = key.to_uppercase();
+    BASES.iter().any(|b| {
+        upper.starts_with(b) && {
+            let rest = &upper[b.len()..];
+            rest.starts_with('\\') && rest.len() > 1
+        }
+    })
+}
+
+#[tauri::command]
+fn scan_leftovers() -> Result<LeftoverReport, String> {
+    #[cfg(not(windows))]
+    {
+        return Err("App leftovers: Windows only.".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use winreg::enums::*;
+        use winreg::RegKey;
+        let mut broken: Vec<LeftoverEntry> = Vec::new();
+        for (hive, hive_name, base) in [
+            (
+                HKEY_LOCAL_MACHINE,
+                "HKLM",
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            ),
+            (
+                HKEY_LOCAL_MACHINE,
+                "HKLM",
+                r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            ),
+            (
+                HKEY_CURRENT_USER,
+                "HKCU",
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            ),
+        ] {
+            let Ok(root) = RegKey::predef(hive).open_subkey(base) else {
+                continue;
+            };
+            for name in root.enum_keys().flatten() {
+                let Ok(sub) = root.open_subkey(&name) else {
+                    continue;
+                };
+                let disp: String = sub.get_value("DisplayName").unwrap_or_default();
+                if disp.is_empty() {
+                    continue;
+                }
+                let loc: String = sub.get_value("InstallLocation").unwrap_or_default();
+                if loc.is_empty() || Path::new(&loc).exists() {
+                    continue;
+                }
+                broken.push(LeftoverEntry {
+                    name: disp,
+                    path: format!("{hive_name}\\{base}\\{name}"),
+                    detail: format!("points at missing {}", loc),
+                });
+                if broken.len() >= 200 {
+                    break;
+                }
+            }
+        }
+        // Orphaned vendor folders: top level of the app-data roots only.
+        // Store apps (Local\Packages) belong to the AppX module, not here.
+        let installed = installed_app_names();
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for var in ["APPDATA", "LOCALAPPDATA"] {
+            if let Ok(p) = std::env::var(var) {
+                roots.push(PathBuf::from(p));
+            }
+        }
+        if let Ok(p) = std::env::var("ProgramData") {
+            roots.push(PathBuf::from(p));
+        }
+        let mut candidates: Vec<LeftoverEntry> = Vec::new();
+        let now = SystemTime::now();
+        'roots: for scope in roots {
+            let entries = match std::fs::read_dir(&scope) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for e in entries.flatten() {
+                if candidates.len() >= 200 {
+                    break 'roots;
+                }
+                let p = e.path();
+                if p.file_name().and_then(|s| s.to_str()) == Some("Packages") {
+                    continue;
+                }
+                let md = match e.metadata() {
+                    Ok(m) if m.is_dir() => m,
+                    _ => continue,
+                };
+                let age_days = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| now.duration_since(t).ok())
+                    .map(|d| d.as_secs() / 86400)
+                    .unwrap_or(0);
+                let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if likely_leftover(fname, age_days, &installed) {
+                    candidates.push(LeftoverEntry {
+                        name: fname.to_string(),
+                        path: p.to_string_lossy().into_owned(),
+                        detail: format!("no installed app matches; untouched {age_days}d"),
+                    });
+                }
+            }
+        }
+        candidates.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(LeftoverReport { broken, candidates })
+    }
+}
+
+#[tauri::command]
+fn remove_leftover_keys(keys: Vec<String>) -> Result<TrashReport, String> {
+    if keys.is_empty() {
+        return Err("Nothing selected.".to_string());
+    }
+    if keys.len() > TRASH_CAP {
+        return Err(format!("Refusing: too many at once ({} max).", TRASH_CAP));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = keys;
+        return Err("App leftovers: Windows only.".to_string());
+    }
+    #[cfg(windows)]
+    {
+        let backup_dir = std::env::var("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join("OSCleaner")
+            .join("reg-backups");
+        if let Err(e) = std::fs::create_dir_all(&backup_dir) {
+            return Err(format!("Cannot create backup dir: {e}"));
+        }
+        let mut results: Vec<TrashItem> = Vec::with_capacity(keys.len());
+        let mut trashed: u64 = 0;
+        let mut failed: u64 = 0;
+        for key in &keys {
+            let mut error = String::new();
+            if !valid_uninstall_key(key) {
+                error = format!("Refusing: outside the uninstall keys: {key}");
+            } else {
+                let safe: String = key
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let dest = backup_dir.join(format!("{safe}.reg"));
+                let exported = std::process::Command::new("reg")
+                    .args(["export", key, &dest.to_string_lossy(), "/y"])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if !exported {
+                    error = "Backup export failed; key untouched.".to_string();
+                } else {
+                    match std::process::Command::new("reg")
+                        .args(["delete", key, "/f"])
+                        .output()
+                    {
+                        Ok(o) if o.status.success() => {}
+                        Ok(o) => {
+                            error = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                            if error.is_empty() {
+                                error = "Removal failed.".to_string();
+                            }
+                        }
+                        Err(e) => {
+                            error = e.to_string();
+                        }
+                    }
+                }
+            }
+            if error.is_empty() {
+                results.push(TrashItem {
+                    path: key.clone(),
+                    ok: true,
+                    error: String::new(),
+                });
+                trashed += 1;
+            } else {
+                results.push(TrashItem {
+                    path: key.clone(),
+                    ok: false,
+                    error,
+                });
+                failed += 1;
+            }
+        }
+        Ok(TrashReport {
+            results,
+            trashed,
+            failed,
+        })
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             use tauri::menu::{Menu, MenuItem};
             use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -1508,7 +1980,11 @@ pub fn run() {
             scan_appx,
             remove_appx,
             run_component_cleanup,
-            system_stats
+            system_stats,
+            active_drivers,
+            remove_drivers,
+            scan_leftovers,
+            remove_leftover_keys
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1789,5 +2265,43 @@ mod tests {
         assert!(s.mem_total >= s.mem_used);
         assert!(!s.disks.is_empty());
         assert!(s.cpu >= 0.0);
+    }
+
+    #[test]
+    fn driver_name_validation() {
+        let mut active = HashSet::new();
+        active.insert("oem9.inf".to_string());
+        assert!(validate_driver_name("oem62.inf", &active).is_ok());
+        assert!(validate_driver_name("oem9.inf", &active).is_err());
+        assert!(validate_driver_name("OEM9.INF", &active).is_err());
+        assert!(validate_driver_name("ntfs.inf", &active).is_err());
+        assert!(validate_driver_name("oem1.inf;del", &active).is_err());
+        assert!(validate_driver_name("", &active).is_err());
+    }
+
+    #[test]
+    fn leftover_matching_and_key_guard() {
+        let mut installed = HashSet::new();
+        installed.insert(normalize_app_name("Google Chrome"));
+        assert!(!likely_leftover("Google", 400, &installed));
+        assert!(likely_leftover("DeadAppPro", 400, &installed));
+        assert!(!likely_leftover("DeadAppPro", 30, &installed));
+        assert!(!likely_leftover("cache", 400, &installed));
+        assert!(valid_uninstall_key(
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{GUID-1234}"
+        ));
+        assert!(!valid_uninstall_key(
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+        ));
+        assert!(!valid_uninstall_key("HKLM\\SOFTWARE\\x;del"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn windows_only_commands_err_elsewhere() {
+        assert!(active_drivers().is_err());
+        assert!(remove_drivers(vec!["oem1.inf".to_string()]).is_err());
+        assert!(scan_leftovers().is_err());
+        assert!(remove_leftover_keys(vec!["HKLM\\SOFTWARE\\x".to_string()]).is_err());
     }
 }

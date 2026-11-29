@@ -1,7 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  isPermissionGranted,
+  requestPermission,
+  sendNotification,
+} from "@tauri-apps/plugin-notification";
 import "./App.css";
 
 interface ScanNode {
@@ -78,6 +83,17 @@ interface RemnantReport {
   errors: number;
 }
 
+interface LeftoverEntry {
+  name: string;
+  path: string;
+  detail: string;
+}
+
+interface LeftoverReport {
+  broken: LeftoverEntry[];
+  candidates: LeftoverEntry[];
+}
+
 interface DriverEntry {
   published: string;
   original: string;
@@ -108,7 +124,7 @@ interface AppxReport {
   totalBytes: number;
 }
 
-type View = "care" | "disk" | "clutter" | "monitors" | "orphans" | "sweep" | "drivers" | "appx" | "component" | "about";
+type View = "care" | "disk" | "clutter" | "monitors" | "orphans" | "sweep" | "drivers" | "appx" | "component" | "leftovers" | "about";
 
 function fmtBytes(n: number): string {
   if (!Number.isFinite(n) || n < 0) return "—";
@@ -155,6 +171,7 @@ const THEMES: Record<View, string> = {
   drivers: "theme-drivers",
   appx: "theme-appx",
   component: "theme-component",
+  leftovers: "theme-leftovers",
   about: "theme-about",
 };
 
@@ -199,6 +216,40 @@ export default function App() {
       return n;
     });
   }
+
+  // Low-disk nudges, once per drive per session. Never breaks the app.
+  const nudged = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    async function check() {
+      try {
+        const s = await invoke<SysStats>("system_stats");
+        for (const d of s.disks) {
+          if (d.total <= 0) continue;
+          const freePct = (d.free / d.total) * 100;
+          if (freePct < 10 && !nudged.current.has(d.mount)) {
+            nudged.current.add(d.mount);
+            let ok = false;
+            try {
+              ok = await isPermissionGranted();
+              if (!ok) ok = (await requestPermission()) === "granted";
+            } catch {
+              ok = false;
+            }
+            if (!ok) return;
+            await sendNotification({
+              title: "Disk space low",
+              body: `${d.mount} is ${(100 - freePct).toFixed(0)}% full — ${fmtBytes(d.free)} free. Open Disk Insight to see what's eating it.`,
+            });
+          }
+        }
+      } catch {
+        /* offline-safe */
+      }
+    }
+    const t = setInterval(() => void check(), 60000);
+    void check();
+    return () => clearInterval(t);
+  }, []);
   return (
     <div className={`app ${THEMES[view]}${dark ? " dark" : ""}`}>
       <Titlebar />
@@ -224,14 +275,12 @@ export default function App() {
           <NavBtn id="drivers" view={view} setView={setView} label="Stale Drivers" icon="⚙" />
           <NavBtn id="appx" view={view} setView={setView} label="AppX Cleanup" icon="▣" />
           <NavBtn id="component" view={view} setView={setView} label="Component Store" icon="⬢" />
-          <button className="navbtn" disabled title="Coming in v0.3">
-            <span className="ni">◧</span>App Leftovers<span className="soon">soon</span>
-          </button>
+          <NavBtn id="leftovers" view={view} setView={setView} label="App Leftovers" icon="◧" />
           <div className="cap">APP</div>
           <NavBtn id="about" view={view} setView={setView} label="About" icon="ⓘ" />
         </nav>
         <div className="sidefoot">
-          <span>v0.6.0 · one-click fix</span>
+          <span>v0.7.0 · guarded removal</span>
           <button className="themebtn" onClick={toggleDark} title="Toggle dark mode">
             {dark ? "☀" : "◐"}
           </button>
@@ -247,6 +296,7 @@ export default function App() {
         {view === "drivers" && <DriversScreen />}
         {view === "appx" && <AppxScreen />}
         {view === "component" && <ComponentScreen />}
+        {view === "leftovers" && <LeftoversScreen />}
         {view === "about" && <About />}
       </main>
       </div>
@@ -365,7 +415,7 @@ function MonitorsScreen() {
           <h1>Monitors</h1>
           <p>Live CPU, memory, and disk — refreshed every 2 seconds.</p>
         </div>
-        <span className="vtag">v0.6</span>
+        <span className="vtag">v0.7</span>
       </div>
       {error !== "" && <div className="err">{error}</div>}
       <div className="cols">
@@ -616,7 +666,7 @@ function SmartCare() {
           <h1>Smart Care</h1>
           <p>One scan for everything — junk, clutter, and space hogs.</p>
         </div>
-        <span className="vtag">v0.6</span>
+        <span className="vtag">v0.7</span>
       </div>
       <div className="card hero">
         <div className="scanrow">
@@ -764,7 +814,7 @@ function DiskInsight() {
           <h1>Disk Insight</h1>
           <p>Browse folders by real size — table or treemap.</p>
         </div>
-        <span className="vtag">v0.6</span>
+        <span className="vtag">v0.7</span>
       </div>
       <div className="card hero">
         <div className="scanrow">
@@ -1123,6 +1173,16 @@ const ACTION_COPY = {
       "Windows will clean its update component store with StartComponentCleanup. Takes several minutes. No ResetBase: installed updates stay uninstallable.",
     confirm: () => "Run cleanup",
   },
+  undriver: {
+    title: "Remove these drivers?",
+    blurb: "Windows will uninstall them via pnputil. In-use drivers are never listed, and anything removed can come back via Windows Update.",
+    confirm: (n: number) => `Remove ${n}`,
+  },
+  unlist: {
+    title: "Remove these entries?",
+    blurb: "Each key is exported to a .reg backup first, then removed. Only uninstall keys can ever be touched.",
+    confirm: (n: number) => `Remove ${n}`,
+  },
 };
 
 function ConfirmModal(props: {
@@ -1130,7 +1190,7 @@ function ConfirmModal(props: {
   bytes: number;
   busy: boolean;
   report: TrashReport | null;
-  action: "trash" | "backup" | "restore" | "remove" | "cleanup" | "fix";
+  action: "trash" | "backup" | "restore" | "remove" | "cleanup" | "fix" | "undriver" | "unlist";
   onConfirm: () => void;
   onClose: () => void;
 }) {
@@ -1164,7 +1224,10 @@ function ConfirmModal(props: {
               </button>
               <button
                 className={
-                  props.action === "trash" || props.action === "remove"
+                  props.action === "trash" ||
+                  props.action === "remove" ||
+                  props.action === "undriver" ||
+                  props.action === "unlist"
                     ? "btn danger"
                     : "btn primary"
                 }
@@ -1326,7 +1389,7 @@ function MyClutter() {
           <h1>My Clutter</h1>
           <p>Large files, old files, and true duplicates by content hash.</p>
         </div>
-        <span className="vtag">v0.6</span>
+        <span className="vtag">v0.7</span>
       </div>
       <div className="card hero">
         <div className="scanrow">
@@ -1574,7 +1637,7 @@ function OrphansScreen() {
           <h1>Installer Orphans</h1>
           <p>Cached installers nothing references — move to backup first.</p>
         </div>
-        <span className="vtag">v0.6</span>
+        <span className="vtag">v0.7</span>
       </div>
       {unsupported ? (
         <div className="card note">
@@ -1840,7 +1903,7 @@ function SweepScreen() {
           <h1>Remnant Sweep</h1>
           <p>Empty folders and stale temp files — preview, then trash.</p>
         </div>
-        <span className="vtag">v0.6</span>
+        <span className="vtag">v0.7</span>
       </div>
       <div className="card hero">
         <div className="scanrow">
@@ -1916,9 +1979,14 @@ function SweepScreen() {
 
 function DriversScreen() {
   const [report, setReport] = useState<DriverReport | null>(null);
+  const [active, setActive] = useState<Set<string>>(new Set());
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [confirming, setConfirming] = useState(false);
+  const [rep, setRep] = useState<TrashReport | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [unsupported, setUnsupported] = useState(false);
+  const elevated = useElevated();
 
   async function runScan() {
     if (busy) return;
@@ -1926,6 +1994,13 @@ function DriversScreen() {
     setError("");
     try {
       setReport(await invoke<DriverReport>("scan_drivers"));
+      try {
+        const a = await invoke<string[]>("active_drivers");
+        setActive(new Set(a.map((s) => s.toLowerCase())));
+      } catch {
+        setActive(new Set());
+      }
+      setSelected(new Set());
     } catch (e) {
       const msg = errText(e);
       if (msg.includes("Windows only")) setUnsupported(true);
@@ -1937,6 +2012,55 @@ function DriversScreen() {
 
   const flagged = report?.drivers.filter((d) => d.superseded) ?? [];
   const flaggedBytes = flagged.reduce((s, d) => s + d.size, 0);
+  const isActive = (pub: string) => active.has(pub.toLowerCase());
+
+  function toggle(pub: string) {
+    setSelected((s) => {
+      const c = new Set(s);
+      if (c.has(pub)) c.delete(pub);
+      else c.add(pub);
+      return c;
+    });
+  }
+
+  const selPaths = [...selected];
+  const selBytes = selPaths.reduce((s, p) => {
+    const f = report?.drivers.find((d) => d.published === p);
+    return s + (f?.size ?? 0);
+  }, 0);
+
+  async function doRemove() {
+    if (selPaths.length === 0 || busy) return;
+    setBusy(true);
+    try {
+      const r = await invoke<TrashReport>("remove_drivers", { published: selPaths });
+      setRep(r);
+      const r2 = await invoke<DriverReport>("scan_drivers");
+      setReport(r2);
+    } catch (e) {
+      setError(errText(e));
+      setConfirming(false);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function closeModal() {
+    setConfirming(false);
+    setRep(null);
+    setSelected(new Set());
+  }
+
+  async function goElevated() {
+    setBusy(true);
+    try {
+      await invoke("restart_elevated");
+      await getCurrentWindow().close();
+    } catch (e) {
+      setError(errText(e));
+      setBusy(false);
+    }
+  }
 
   return (
     <div>
@@ -1945,7 +2069,7 @@ function DriversScreen() {
           <h1>Stale Drivers</h1>
           <p>Third-party driver packages by size — oldest per device flagged.</p>
         </div>
-        <span className="vtag">v0.6</span>
+        <span className="vtag">v0.7</span>
       </div>
       {unsupported ? (
         <div className="card note">
@@ -1954,6 +2078,9 @@ function DriversScreen() {
         </div>
       ) : (
         <>
+          {elevated === false && (
+            <AdminBanner onRestart={() => void goElevated()} busy={busy} />
+          )}
           <div className="card hero">
             <div className="scanrow">
               <button className="btn primary" onClick={() => void runScan()} disabled={busy}>
@@ -1974,6 +2101,7 @@ function DriversScreen() {
                 <table className="dtable">
                   <thead>
                     <tr>
+                      <th className="checkcol" />
                       <th>Published</th>
                       <th>Provider</th>
                       <th>Class</th>
@@ -1983,35 +2111,81 @@ function DriversScreen() {
                     </tr>
                   </thead>
                   <tbody>
-                    {report.drivers.map((d) => (
-                      <tr key={d.published} className={d.superseded ? "picked" : ""}>
-                        <td>
-                          <span className="fname" title={d.original}>
-                            {d.published}
-                          </span>
-                        </td>
-                        <td>{d.provider}</td>
-                        <td>{d.className}</td>
-                        <td>{d.version}</td>
-                        <td className="num">{fmtBytes(d.size)}</td>
-                        <td>
-                          {d.superseded ? (
-                            <span className="badge warn">superseded?</span>
-                          ) : (
-                            <span className="muted">current</span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
+                    {report.drivers.map((d) => {
+                      const activeNow = isActive(d.published);
+                      const removable = d.superseded && !activeNow;
+                      return (
+                        <tr
+                          key={d.published}
+                          className={selected.has(d.published) ? "picked" : ""}
+                        >
+                          <td>
+                            {removable ? (
+                              <input
+                                type="checkbox"
+                                className="check"
+                                checked={selected.has(d.published)}
+                                onChange={() => toggle(d.published)}
+                                aria-label={`Select ${d.published}`}
+                              />
+                            ) : (
+                              <span className="muted" title={activeNow ? "In use by attached hardware" : "Newest for its device"}>
+                                ⊘
+                              </span>
+                            )}
+                          </td>
+                          <td>
+                            <span className="fname" title={d.original}>
+                              {d.published}
+                            </span>
+                          </td>
+                          <td>{d.provider}</td>
+                          <td>{d.className}</td>
+                          <td>{d.version}</td>
+                          <td className="num">{fmtBytes(d.size)}</td>
+                          <td>
+                            {activeNow ? (
+                              <span className="badge">in use</span>
+                            ) : d.superseded ? (
+                              <span className="badge warn">superseded?</span>
+                            ) : (
+                              <span className="muted">current</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
               <div className="card note">
-                Read-only in v0.5. Flags mean “same provider and class, older
-                than the newest” — verify before removing anything. Per-package
-                sizes include content shared with other packages. Removal with
-                active-driver verification lands in v0.6.
+                Only superseded packages that are NOT in use can be selected —
+                and the backend re-verifies at removal time. Removed drivers
+                can be reinstalled via Windows Update.
               </div>
+              {!confirming && (
+                <ReviewBar
+                  count={selPaths.length}
+                  bytes={selBytes}
+                  cta="Review & remove"
+                  onReview={() => {
+                    setRep(null);
+                    setConfirming(true);
+                  }}
+                  onClear={() => setSelected(new Set())}
+                />
+              )}
+              {confirming && (
+                <ConfirmModal
+                  paths={selPaths}
+                  bytes={selBytes}
+                  busy={busy}
+                  report={rep}
+                  action="undriver"
+                  onConfirm={() => void doRemove()}
+                  onClose={closeModal}
+                />
+              )}
             </>
           )}
         </>
@@ -2094,7 +2268,7 @@ function AppxScreen() {
           <h1>AppX Cleanup</h1>
           <p>Store apps by size — system packages can never be selected.</p>
         </div>
-        <span className="vtag">v0.6</span>
+        <span className="vtag">v0.7</span>
       </div>
       {unsupported ? (
         <div className="card note">
@@ -2249,7 +2423,7 @@ function ComponentScreen() {
           <h1>Component Store</h1>
           <p>Windows&apos; own cleanup, run safely — no ResetBase, no Analyze.</p>
         </div>
-        <span className="vtag">v0.6</span>
+        <span className="vtag">v0.7</span>
       </div>
       {unsupported ? (
         <div className="card note">
@@ -2300,6 +2474,221 @@ function ComponentScreen() {
   );
 }
 
+function LeftoversScreen() {
+  const [report, setReport] = useState<LeftoverReport | null>(null);
+  const [selKeys, setSelKeys] = useState<Set<string>>(new Set());
+  const [selDirs, setSelDirs] = useState<Set<string>>(new Set());
+  const [confirming, setConfirming] = useState<null | "unlist" | "trash">(null);
+  const [rep, setRep] = useState<TrashReport | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [unsupported, setUnsupported] = useState(false);
+
+  async function runScan() {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      setReport(await invoke<LeftoverReport>("scan_leftovers"));
+    } catch (e) {
+      const msg = errText(e);
+      if (msg.includes("Windows only")) setUnsupported(true);
+      else setError(msg);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function toggle(set: Set<string>, apply: (s: Set<string>) => void, path: string) {
+    const c = new Set(set);
+    if (c.has(path)) c.delete(path);
+    else c.add(path);
+    apply(c);
+  }
+
+  const keyPaths = [...selKeys];
+  const dirPaths = [...selDirs];
+
+  async function doUnlist() {
+    if (keyPaths.length === 0 || busy) return;
+    setBusy(true);
+    try {
+      const r = await invoke<TrashReport>("remove_leftover_keys", { keys: keyPaths });
+      setRep(r);
+      setReport(await invoke<LeftoverReport>("scan_leftovers"));
+    } catch (e) {
+      setError(errText(e));
+      setConfirming(null);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function doTrashDirs() {
+    if (dirPaths.length === 0 || busy) return;
+    setBusy(true);
+    try {
+      const r = await invoke<TrashReport>("trash_delete", { paths: dirPaths });
+      setRep(r);
+      setReport(await invoke<LeftoverReport>("scan_leftovers"));
+    } catch (e) {
+      setError(errText(e));
+      setConfirming(null);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function closeModal() {
+    setConfirming(null);
+    setRep(null);
+    setSelKeys(new Set());
+    setSelDirs(new Set());
+  }
+
+  function entryTable(
+    entries: LeftoverEntry[],
+    selected: Set<string>,
+    onToggle: (p: string) => void,
+    empty: string
+  ) {
+    if (entries.length === 0) return <p className="muted">{empty}</p>;
+    return (
+      <table className="dtable">
+        <thead>
+          <tr>
+            <th className="checkcol" />
+            <th>Name</th>
+            <th>Detail</th>
+          </tr>
+        </thead>
+        <tbody>
+          {entries.slice(0, 100).map((e) => (
+            <tr key={e.path} className={selected.has(e.path) ? "picked" : ""}>
+              <td>
+                <input
+                  type="checkbox"
+                  className="check"
+                  checked={selected.has(e.path)}
+                  onChange={() => onToggle(e.path)}
+                  aria-label={`Select ${e.name}`}
+                />
+              </td>
+              <td>
+                <span className="fname" title={e.path}>
+                  {e.name}
+                </span>
+              </td>
+              <td>
+                <span className="muted small">{e.detail}</span>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    );
+  }
+
+  return (
+    <div>
+      <div className="topbar">
+        <div>
+          <h1>App Leftovers</h1>
+          <p>Broken uninstall entries and orphaned app folders.</p>
+        </div>
+        <span className="vtag">v0.7</span>
+      </div>
+      {unsupported ? (
+        <div className="card note">
+          This module reads Windows install records, so it only runs on
+          Windows.
+        </div>
+      ) : (
+        <>
+          <div className="card hero">
+            <div className="scanrow">
+              <button className="btn primary" onClick={() => void runScan()} disabled={busy}>
+                {busy ? "Scanning…" : "Scan for leftovers"}
+              </button>
+            </div>
+            {error !== "" && <div className="err">{error}</div>}
+          </div>
+          {report && (
+            <div className="cols">
+              <div className="card">
+                <h2>Broken uninstall entries ({report.broken.length})</h2>
+                {entryTable(
+                  report.broken,
+                  selKeys,
+                  (p) => toggle(selKeys, setSelKeys, p),
+                  "None found."
+                )}
+                {selKeys.size > 0 && (
+                  <div className="btnrow">
+                    <button
+                      className="btn danger"
+                      onClick={() => {
+                        setRep(null);
+                        setConfirming("unlist");
+                      }}
+                    >
+                      Remove {selKeys.size} entries
+                    </button>
+                  </div>
+                )}
+              </div>
+              <div className="card">
+                <h2>Orphaned folders ({report.candidates.length})</h2>
+                {entryTable(
+                  report.candidates,
+                  selDirs,
+                  (p) => toggle(selDirs, setSelDirs, p),
+                  "None found."
+                )}
+                {selDirs.size > 0 && (
+                  <div className="btnrow">
+                    <button
+                      className="btn danger"
+                      onClick={() => {
+                        setRep(null);
+                        setConfirming("trash");
+                      }}
+                    >
+                      Trash {selDirs.size} folders
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+          {confirming === "unlist" && (
+            <ConfirmModal
+              paths={keyPaths}
+              bytes={0}
+              busy={busy}
+              report={rep}
+              action="unlist"
+              onConfirm={() => void doUnlist()}
+              onClose={closeModal}
+            />
+          )}
+          {confirming === "trash" && (
+            <ConfirmModal
+              paths={dirPaths}
+              bytes={0}
+              busy={busy}
+              report={rep}
+              action="trash"
+              onConfirm={() => void doTrashDirs()}
+              onClose={closeModal}
+            />
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 function About() {
   return (
     <div>
@@ -2312,11 +2701,11 @@ function About() {
       <div className="card about">
         <img src="/icon.png" alt="OS Cleaner" className="aboutlogo" />
         <h2>OS Cleaner</h2>
-        <p className="muted">by Don Pely · v0.6.0 · MIT License</p>
+        <p className="muted">by Don Pely · v0.7.0 · MIT License</p>
         <p>
-          A cross-platform system cleaner and disk analyzer. v0.6 fixes
-          common clutter in one click and watches CPU, memory, and disk
-          live — approve-first, nothing silent.
+          A cross-platform system cleaner and disk analyzer. v0.7 removes
+          stale drivers only when no hardware uses them, and clears app
+          leftovers with registry backup first.
         </p>
         <button
           className="btn"

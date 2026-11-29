@@ -1106,6 +1106,15 @@ tr.picked td {
   overflow-y: auto;
 }
 
+/* ---------- v0.7: leftovers theme ---------- */
+.theme-leftovers {
+  --accent: #92400e;
+  --accent2: #b45309;
+  --accent-rgb: 146, 64, 14;
+  --bg1: #fefce8;
+  --bg2: #fef3c7;
+}
+
 /* ---------- v0.6: monitors theme ---------- */
 .theme-monitors {
   --accent: #16a34a;
@@ -1113,6 +1122,15 @@ tr.picked td {
   --accent-rgb: 22, 163, 74;
   --bg1: #f0fdf4;
   --bg2: #dcfce7;
+}
+
+/* ---------- v0.7: leftovers theme ---------- */
+.theme-leftovers {
+  --accent: #92400e;
+  --accent2: #b45309;
+  --accent-rgb: 146, 64, 14;
+  --bg1: #fefce8;
+  --bg2: #fef3c7;
 }
 
 /* ---------- v0.6: monitors + fix ---------- */
