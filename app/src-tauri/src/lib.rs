@@ -1915,6 +1915,354 @@ fn remove_leftover_keys(keys: Vec<String>) -> Result<TrashReport, String> {
     }
 }
 
+// ---- App updater (v0.8): winget on Windows, Homebrew on macOS ----
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdate {
+    name: String,
+    id: String,
+    version: String,
+    available: String,
+    source: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateScan {
+    manager: String,
+    updates: Vec<AppUpdate>,
+    note: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateResult {
+    id: String,
+    ok: bool,
+    message: String,
+}
+
+/// Last `max` chars of a log, for short per-app messages.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn tail(text: &str, max: usize) -> String {
+    let t = text.trim();
+    if t.chars().count() <= max {
+        return t.to_string();
+    }
+    t.chars()
+        .rev()
+        .take(max)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect()
+}
+
+/// Byte-safe column slice: clamps to char boundaries so multibyte names
+/// (e.g. "HWiNFO®") can never panic the parser.
+fn col_slice(line: &str, start: usize, end: usize) -> &str {
+    let len = line.len();
+    let mut s = start.min(len);
+    let mut e = end.min(len);
+    while s < len && !line.is_char_boundary(s) {
+        s += 1;
+    }
+    while e > s && !line.is_char_boundary(e) {
+        e -= 1;
+    }
+    line.get(s..e).unwrap_or("").trim()
+}
+
+fn is_single_token(s: &str) -> bool {
+    !s.is_empty() && !s.chars().any(|c| c.is_whitespace())
+}
+
+/// Parse `winget upgrade` table output. winget offers no stable
+/// machine-readable format here, so column edges come from the header row
+/// (names may contain spaces; Id/Version/Available/Source never do).
+/// en-US headers assumed; anything else yields an empty list, never garbage.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_winget_upgrade_table(text: &str) -> Vec<AppUpdate> {
+    let mut lines = text.lines();
+    let header = match lines.by_ref().find(|l| {
+        l.starts_with("Name") && l.contains("Available") && l.contains("Source")
+    }) {
+        Some(h) => h,
+        None => return Vec::new(),
+    };
+    let mut starts = Vec::with_capacity(5);
+    for h in ["Name", "Id", "Version", "Available", "Source"] {
+        match header.find(h) {
+            Some(p) => starts.push(p),
+            None => return Vec::new(),
+        }
+    }
+    if starts.windows(2).any(|w| w[0] >= w[1]) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for line in lines {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.chars().all(|c| c == '-' || c == ' ') {
+            continue; // ---- separator
+        }
+        if t.ends_with("available.") || t.starts_with("No ") {
+            continue; // "N upgrades available." / "No applicable update found."
+        }
+        if let Some(u) = parse_winget_row(line, &starts) {
+            out.push(u);
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_winget_row(line: &str, starts: &[usize]) -> Option<AppUpdate> {
+    let ends = [starts[1], starts[2], starts[3], starts[4], usize::MAX];
+    let name = col_slice(line, starts[0], ends[0]);
+    let id = col_slice(line, starts[1], ends[1]);
+    let version = col_slice(line, starts[2], ends[2]);
+    let available = col_slice(line, starts[3], ends[3]);
+    let source = col_slice(line, starts[4], ends[4]);
+    if !name.is_empty()
+        && [id, version, available, source]
+            .iter()
+            .all(|c| is_single_token(c))
+    {
+        return Some(AppUpdate {
+            name: name.to_string(),
+            id: id.to_string(),
+            version: version.to_string(),
+            available: available.to_string(),
+            source: source.to_string(),
+        });
+    }
+    // Fallback for rows whose multibyte names shift byte columns: the last
+    // four whitespace tokens are Id/Version/Available/Source, but only when
+    // Source is a known winget source — this keeps warning prose
+    // ("6 package(s) have version numbers...") out of the list.
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    if toks.len() < 5 {
+        return None;
+    }
+    let n = toks.len();
+    let (id, version, available, source) = (toks[n - 4], toks[n - 3], toks[n - 2], toks[n - 1]);
+    if source != "winget" && source != "msstore" {
+        return None;
+    }
+    let name_end = line.find(id).unwrap_or(0);
+    let name = line.get(..name_end).unwrap_or("").trim();
+    if name.is_empty()
+        || !is_single_token(id)
+        || !is_single_token(version)
+        || !is_single_token(available)
+    {
+        return None;
+    }
+    Some(AppUpdate {
+        name: name.to_string(),
+        id: id.to_string(),
+        version: version.to_string(),
+        available: available.to_string(),
+        source: source.to_string(),
+    })
+}
+
+/// Parse `brew outdated --json=v2`. Value-based so extra brew fields can't
+/// break us; unknown shapes yield an empty list.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_brew_outdated_json(text: &str) -> Vec<AppUpdate> {
+    let v: serde_json::Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for (key, source) in [("formulae", "brew:formula"), ("casks", "brew:cask")] {
+        let arr = match v.get(key).and_then(|a| a.as_array()) {
+            Some(a) => a,
+            None => continue,
+        };
+        for e in arr {
+            let name = e.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let current = e
+                .get("current_version")
+                .and_then(|c| c.as_str())
+                .unwrap_or("");
+            let installed = e
+                .get("installed_versions")
+                .and_then(|iv| iv.as_array())
+                .and_then(|iv| iv.first())
+                .and_then(|iv| iv.as_str())
+                .unwrap_or("?");
+            if name.is_empty() || current.is_empty() || installed == current {
+                continue;
+            }
+            out.push(AppUpdate {
+                name: name.to_string(),
+                id: name.to_string(),
+                version: installed.to_string(),
+                available: current.to_string(),
+                source: source.to_string(),
+            });
+        }
+    }
+    out
+}
+
+#[tauri::command]
+fn scan_updates() -> Result<UpdateScan, String> {
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("winget")
+            .args([
+                "upgrade",
+                "--accept-source-agreements",
+                "--disable-interactivity",
+            ])
+            .output()
+            .map_err(|e| {
+                format!(
+                    "winget didn't run ({e}). Install App Installer from the Microsoft Store, then try again."
+                )
+            })?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let mut updates = parse_winget_upgrade_table(&text);
+        if !out.status.success() && updates.is_empty() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("winget exited {}: {}", out.status, tail(&err, 400)));
+        }
+        updates.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        Ok(UpdateScan {
+            manager: "winget".to_string(),
+            updates,
+            note: String::new(),
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("brew")
+            .args(["outdated", "--json=v2"])
+            .output()
+            .map_err(|e| {
+                format!("Homebrew not found ({e}). Install it from https://brew.sh, then try again.")
+            })?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("brew outdated failed: {}", tail(&err, 400)));
+        }
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let mut updates = parse_brew_outdated_json(&text);
+        updates.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        Ok(UpdateScan {
+            manager: "brew".to_string(),
+            updates,
+            note: String::new(),
+        })
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Ok(UpdateScan {
+            manager: "none".to_string(),
+            updates: Vec::new(),
+            note: "App updates are supported on Windows (winget) and macOS (Homebrew) for now."
+                .to_string(),
+        })
+    }
+}
+
+#[tauri::command]
+fn apply_updates(ids: Vec<String>) -> Result<Vec<UpdateResult>, String> {
+    if ids.is_empty() {
+        return Err("Nothing selected.".to_string());
+    }
+    #[cfg(windows)]
+    {
+        let mut out = Vec::new();
+        for id in ids.iter().take(500) {
+            // --exact re-verifies the target at execution time: no fuzzy id.
+            let r = std::process::Command::new("winget")
+                .args([
+                    "upgrade",
+                    "--id",
+                    id,
+                    "--exact",
+                    "--silent",
+                    "--accept-source-agreements",
+                    "--accept-package-agreements",
+                    "--disable-interactivity",
+                ])
+                .output();
+            match r {
+                Ok(o) => {
+                    let msg = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    );
+                    out.push(UpdateResult {
+                        id: id.clone(),
+                        ok: o.status.success(),
+                        message: if o.status.success() {
+                            "Updated.".to_string()
+                        } else {
+                            tail(&msg, 400)
+                        },
+                    });
+                }
+                Err(e) => out.push(UpdateResult {
+                    id: id.clone(),
+                    ok: false,
+                    message: e.to_string(),
+                }),
+            }
+        }
+        Ok(out)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut out = Vec::new();
+        for id in ids.iter().take(500) {
+            let r = std::process::Command::new("brew")
+                .args(["upgrade", id])
+                .output();
+            match r {
+                Ok(o) => {
+                    let msg = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    );
+                    out.push(UpdateResult {
+                        id: id.clone(),
+                        ok: o.status.success(),
+                        message: if o.status.success() {
+                            "Updated.".to_string()
+                        } else {
+                            tail(&msg, 400)
+                        },
+                    });
+                }
+                Err(e) => out.push(UpdateResult {
+                    id: id.clone(),
+                    ok: false,
+                    message: e.to_string(),
+                }),
+            }
+        }
+        Ok(out)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = &ids;
+        Err("App updates are supported on Windows (winget) and macOS (Homebrew) for now."
+            .to_string())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1984,7 +2332,9 @@ pub fn run() {
             active_drivers,
             remove_drivers,
             scan_leftovers,
-            remove_leftover_keys
+            remove_leftover_keys,
+            scan_updates,
+            apply_updates
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -2302,6 +2652,95 @@ mod tests {
         assert!(active_drivers().is_err());
         assert!(remove_drivers(vec!["oem1.inf".to_string()]).is_err());
         assert!(scan_leftovers().is_err());
+        assert!(apply_updates(Vec::new()).is_err());
         assert!(remove_leftover_keys(vec!["HKLM\\SOFTWARE\\x".to_string()]).is_err());
+    }
+
+    const WINGET_TABLE: &str = concat!(
+        "Name                Id              Version    Available  Source\n",
+        "----------------------------------------------------------------------\n",
+        "7-Zip               7zip.7zip       26.05      26.06      winget\n",
+        "Foo  Bar Tool       foo.bar         1.0        2.0        winget\n",
+        "HWiNFO® 64         hw.info         8.54       8.60       winget\n",
+        "Calc                m.calc          1.0        1.1        msstore\n",
+        "Same                s.same          2.0        2.0        winget\n",
+        "6 package(s) have version numbers that cannot be determined. Use --include-unknown to see all results.\n",
+        "5 upgrades available.\n",
+    );
+
+    #[test]
+    fn winget_table_parses_rows_and_skips_prose() {
+        let u = parse_winget_upgrade_table(WINGET_TABLE);
+        let ids: Vec<&str> = u.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["7zip.7zip", "foo.bar", "hw.info", "m.calc", "s.same"]
+        );
+        assert_eq!(u[0].name, "7-Zip");
+        assert_eq!(u[0].version, "26.05");
+        assert_eq!(u[0].available, "26.06");
+        assert_eq!(u[0].source, "winget");
+        // Double space inside a name survives (positional columns, not split).
+        assert_eq!(u[1].name, "Foo  Bar Tool");
+        // Multibyte name never panics and parses whole.
+        assert_eq!(u[2].name, "HWiNFO® 64");
+        assert_eq!(u[2].available, "8.60");
+        assert_eq!(u[3].source, "msstore");
+    }
+
+    #[test]
+    fn winget_table_rejects_unknown_headers() {
+        // Non-English headers (or no table at all) -> empty list, not garbage.
+        assert!(parse_winget_upgrade_table("Nom  ID  Version  Disponible  Source\n").is_empty());
+        assert!(parse_winget_upgrade_table("No applicable update found.\n").is_empty());
+        assert!(parse_winget_upgrade_table("").is_empty());
+    }
+
+    #[test]
+    fn winget_row_falls_back_when_columns_shift() {
+        // Simulates a row whose byte columns don't match the header
+        // (multibyte padding drift): right-anchored fallback still parses it.
+        let starts = [0usize, 20, 30, 40, 50];
+        let row = parse_winget_row("My App 1.0 my.app 1.0 2.0 winget", &starts).unwrap();
+        assert_eq!(row.name, "My App 1.0");
+        assert_eq!(row.id, "my.app");
+        assert_eq!(row.available, "2.0");
+        // ...but warning prose with an unknown trailing token stays out.
+        assert!(
+            parse_winget_row(
+                "6 package(s) have version numbers that require attention please",
+                &starts
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn col_slice_never_panics_on_multibyte() {
+        assert_eq!(col_slice("ab®cd", 0, 3), "ab");
+        assert_eq!(col_slice("ab®cd", 2, 4), "®");
+        assert_eq!(col_slice("x", 5, 99), "");
+        assert_eq!(tail("abcdef", 4), "cdef");
+        assert_eq!(tail("  ab  ", 4), "ab");
+    }
+
+    const BREW_JSON: &str = r#"{"formulae":[{"name":"git","installed_versions":["2.55.0"],"current_version":"2.56.1"}],"casks":[{"name":"vlc","installed_versions":["3.0.20"],"current_version":"3.0.21"},{"name":"same","installed_versions":["1.0"],"current_version":"1.0"}]}"#;
+
+    #[test]
+    fn brew_json_parses_formulae_and_casks() {
+        let u = parse_brew_outdated_json(BREW_JSON);
+        assert_eq!(u.len(), 2);
+        assert_eq!(u[0].id, "git");
+        assert_eq!(u[0].version, "2.55.0");
+        assert_eq!(u[0].available, "2.56.1");
+        assert_eq!(u[0].source, "brew:formula");
+        assert_eq!(u[1].id, "vlc");
+        assert_eq!(u[1].source, "brew:cask");
+    }
+
+    #[test]
+    fn brew_json_rejects_garbage() {
+        assert!(parse_brew_outdated_json("not json").is_empty());
+        assert!(parse_brew_outdated_json("{}").is_empty());
     }
 }

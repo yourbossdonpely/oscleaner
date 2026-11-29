@@ -27,9 +27,9 @@ real cleanups: [bloat.md](./bloat.md) is the full session log this app grew out 
 
 | Platform | File |
 |----------|------|
-| Windows | [`Setup exe`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.7.0/OS.Cleaner_0.7.0_x64-setup.exe) (NSIS installer) · [`MSI`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.7.0/OS.Cleaner_0.7.0_x64_en-US.msi) |
-| macOS (Intel + Apple Silicon) | [`DMG`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.7.0/OS.Cleaner_0.7.0_universal.dmg) (universal, ad-hoc signed) |
-| Linux | [`AppImage`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.7.0/OS.Cleaner_0.7.0_amd64.AppImage) · [`DEB`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.7.0/OS.Cleaner_0.7.0_amd64.deb) · [`RPM`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.7.0/OS.Cleaner-0.7.0-1.x86_64.rpm) |
+| Windows | [`Setup exe`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.8.0/OS.Cleaner_0.8.0_x64-setup.exe) (NSIS installer) · [`MSI`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.8.0/OS.Cleaner_0.8.0_x64_en-US.msi) |
+| macOS (Intel + Apple Silicon) | [`DMG`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.8.0/OS.Cleaner_0.8.0_universal.dmg) (universal, ad-hoc signed) |
+| Linux | [`AppImage`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.8.0/OS.Cleaner_0.8.0_amd64.AppImage) · [`DEB`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.8.0/OS.Cleaner_0.8.0_amd64.deb) · [`RPM`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.8.0/OS.Cleaner-0.8.0-1.x86_64.rpm) |
 
 All releases live on the [releases page](https://github.com/yourbossdonpely/oscleaner/releases).
 
@@ -52,6 +52,8 @@ All releases live on the [releases page](https://github.com/yourbossdonpely/oscl
 ![Smart Fix screen](docs/screenshots/v0.6-smartfix.png)
 ![App Leftovers screen](docs/screenshots/v0.7-leftovers.png)
 ![Driver removal screen](docs/screenshots/v0.7-drivers.png)
+![App updater screen](docs/screenshots/v0.8-updater.png)
+![App updater approval](docs/screenshots/v0.8-updater-confirm.png)
 
 ## Features
 
@@ -77,6 +79,7 @@ All releases live on the [releases page](https://github.com/yourbossdonpely/oscl
 | Smart Fix one-click | ✅ v0.6 | Temp trash + orphan backup behind one approval |
 | System monitors + tray | ✅ v0.6 | Live CPU/RAM/disk, tray show/hide/quit |
 | AppX cleanup | ✅ v0.5 | Per-app remove, system packages locked |
+| App updater | ✅ v0.8 | winget/brew scan, approve-first per-app updates |
 | Container bases | ⬜ planned | Orphaned images via supported removal |
 | Auto-update | ⬜ planned | Signed updates, needs certs |
 
@@ -232,8 +235,9 @@ Duplicate skill ids exist, so load by full path:
 5. (done in v0.5.0) Stale drivers report + AppX cleanup + Component store.
 6. (done in v0.6.0) Smart Fix one-click + system monitors/tray.
 7. (done in v0.7.0) Driver removal + App Leftovers + tray nudges.
-8. (next, v0.8) Auto-update with signing keys; performance tasks.
-9. Beta: dogfood on real machines; stores.
+8. (done in v0.8.0) App updater: winget/brew scan + approve-first updates.
+9. (next, v0.9) Performance tasks; downloads cleaner.
+10. Beta: dogfood on real machines; stores. Auto-update with signing keys once certs exist.
 
 ## 6. Legal notes (do not skip)
 

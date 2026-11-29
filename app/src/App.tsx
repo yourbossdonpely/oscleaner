@@ -124,7 +124,27 @@ interface AppxReport {
   totalBytes: number;
 }
 
-type View = "care" | "disk" | "clutter" | "monitors" | "orphans" | "sweep" | "drivers" | "appx" | "component" | "leftovers" | "about";
+interface AppUpdate {
+  name: string;
+  id: string;
+  version: string;
+  available: string;
+  source: string;
+}
+
+interface UpdateScan {
+  manager: string;
+  updates: AppUpdate[];
+  note: string;
+}
+
+interface UpdateResult {
+  id: string;
+  ok: boolean;
+  message: string;
+}
+
+type View = "care" | "disk" | "clutter" | "monitors" | "orphans" | "sweep" | "drivers" | "appx" | "component" | "leftovers" | "updater" | "about";
 
 function fmtBytes(n: number): string {
   if (!Number.isFinite(n) || n < 0) return "—";
@@ -172,6 +192,7 @@ const THEMES: Record<View, string> = {
   appx: "theme-appx",
   component: "theme-component",
   leftovers: "theme-leftovers",
+  updater: "theme-updater",
   about: "theme-about",
 };
 
@@ -276,11 +297,12 @@ export default function App() {
           <NavBtn id="appx" view={view} setView={setView} label="AppX Cleanup" icon="▣" />
           <NavBtn id="component" view={view} setView={setView} label="Component Store" icon="⬢" />
           <NavBtn id="leftovers" view={view} setView={setView} label="App Leftovers" icon="◧" />
+          <NavBtn id="updater" view={view} setView={setView} label="App Updater" icon="⬆" />
           <div className="cap">APP</div>
           <NavBtn id="about" view={view} setView={setView} label="About" icon="ⓘ" />
         </nav>
         <div className="sidefoot">
-          <span>v0.7.0 · guarded removal</span>
+          <span>v0.8.0 · app updater</span>
           <button className="themebtn" onClick={toggleDark} title="Toggle dark mode">
             {dark ? "☀" : "◐"}
           </button>
@@ -297,6 +319,7 @@ export default function App() {
         {view === "appx" && <AppxScreen />}
         {view === "component" && <ComponentScreen />}
         {view === "leftovers" && <LeftoversScreen />}
+        {view === "updater" && <UpdaterScreen />}
         {view === "about" && <About />}
       </main>
       </div>
@@ -2689,6 +2712,223 @@ function LeftoversScreen() {
   );
 }
 
+function UpdaterScreen() {
+  const [scan, setScan] = useState<UpdateScan | null>(null);
+  const [sel, setSel] = useState<Set<string>>(new Set());
+  const [confirming, setConfirming] = useState(false);
+  const [results, setResults] = useState<UpdateResult[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function runScan() {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    setResults(null);
+    setConfirming(false);
+    try {
+      const s = await invoke<UpdateScan>("scan_updates");
+      setScan(s);
+      setSel(new Set(s.updates.map((u) => u.id)));
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function toggle(id: string) {
+    const c = new Set(sel);
+    if (c.has(id)) c.delete(id);
+    else c.add(id);
+    setSel(c);
+  }
+
+  function toggleAll() {
+    if (!scan) return;
+    if (sel.size >= scan.updates.length) setSel(new Set());
+    else setSel(new Set(scan.updates.map((u) => u.id)));
+  }
+
+  async function doUpdate() {
+    const ids = [...sel];
+    if (ids.length === 0 || busy) return;
+    setBusy(true);
+    try {
+      const r = await invoke<UpdateResult[]>("apply_updates", { ids });
+      setResults(r);
+      setConfirming(false);
+      setSel(new Set());
+      setScan(await invoke<UpdateScan>("scan_updates"));
+    } catch (e) {
+      setError(errText(e));
+      setConfirming(false);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const names = new Map((scan?.updates ?? []).map((u) => [u.id, u.name]));
+  const okCount = (results ?? []).filter((r) => r.ok).length;
+  const allChecked =
+    scan !== null && scan.updates.length > 0 && sel.size >= scan.updates.length;
+
+  return (
+    <div>
+      <div className="topbar">
+        <div>
+          <h1>App Updater</h1>
+          <p>Updates installed apps through the system package manager.</p>
+        </div>
+        <span className="vtag">v0.8</span>
+      </div>
+      <div className="card hero">
+        <div className="scanrow">
+          <button className="btn primary" onClick={() => void runScan()} disabled={busy}>
+            {busy && results === null && !confirming ? "Scanning…" : "Check for updates"}
+          </button>
+          {scan && scan.manager !== "none" && (
+            <span className="badge">via {scan.manager === "winget" ? "winget" : "Homebrew"}</span>
+          )}
+        </div>
+        <p className="muted small">
+          You approve every app first. Each update then runs that app's own
+          installer, which may ask for admin approval.
+        </p>
+        {error !== "" && <div className="err">{error}</div>}
+      </div>
+      {scan && scan.manager === "none" && (
+        <div className="card note">{scan.note}</div>
+      )}
+      {scan && scan.manager !== "none" && scan.updates.length === 0 && (
+        <div className="card note">Everything is up to date. 🎉</div>
+      )}
+      {scan && scan.updates.length > 0 && (
+        <div className="card">
+          <h2>Available updates ({scan.updates.length})</h2>
+          <table className="dtable">
+            <thead>
+              <tr>
+                <th className="checkcol">
+                  <input
+                    type="checkbox"
+                    className="check"
+                    checked={allChecked}
+                    onChange={toggleAll}
+                    aria-label="Select all updates"
+                  />
+                </th>
+                <th>App</th>
+                <th>Installed</th>
+                <th>Available</th>
+                <th>Source</th>
+              </tr>
+            </thead>
+            <tbody>
+              {scan.updates.slice(0, 200).map((u, i) => (
+                <tr key={`${u.id}__${i}`} className={sel.has(u.id) ? "picked" : ""}>
+                  <td>
+                    <input
+                      type="checkbox"
+                      className="check"
+                      checked={sel.has(u.id)}
+                      onChange={() => toggle(u.id)}
+                      aria-label={`Select ${u.name}`}
+                    />
+                  </td>
+                  <td>
+                    <span className="fname" title={u.id}>
+                      {u.name}
+                    </span>
+                  </td>
+                  <td>
+                    <span className="muted small">{u.version}</span>
+                  </td>
+                  <td>
+                    <span className="fname">{u.available}</span>
+                  </td>
+                  <td>
+                    <span className="muted small">{u.source}</span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {!confirming && (
+            <div className="btnrow">
+              <button
+                className="btn primary"
+                onClick={() => {
+                  setResults(null);
+                  setConfirming(true);
+                }}
+                disabled={sel.size === 0 || busy}
+              >
+                Update selected ({sel.size})
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {confirming && results === null && (
+        <div className="card">
+          <h2>Update {sel.size} apps?</h2>
+          <p className="muted">
+            Nothing runs until you confirm. Installers may show their own
+            prompts after that.
+          </p>
+          <div className="modallist">
+            {[...sel].map((id) => (
+              <div key={id} className="modpath" title={id}>
+                {names.get(id) ?? id}
+              </div>
+            ))}
+          </div>
+          <div className="modalbtns">
+            <button className="btn" onClick={() => setConfirming(false)} disabled={busy}>
+              Cancel
+            </button>
+            <button
+              className="btn primary"
+              onClick={() => void doUpdate()}
+              disabled={busy}
+            >
+              {busy ? "Updating…" : `Update ${sel.size} apps`}
+            </button>
+          </div>
+        </div>
+      )}
+      {results !== null && (
+        <div className="card">
+          <h2>
+            {okCount === results.length
+              ? "All updated"
+              : `${okCount} updated, ${results.length - okCount} failed`}
+          </h2>
+          <div className="modallist">
+            {results.map((r) => (
+              <div
+                key={r.id}
+                className={r.ok ? "modok" : "moderr"}
+                title={r.ok ? r.id : `${r.id} — ${r.message}`}
+              >
+                {r.ok ? "✓ " : "✗ "}
+                {names.get(r.id) ?? r.id}
+                {r.ok ? "" : ` — ${r.message}`}
+              </div>
+            ))}
+          </div>
+          <div className="btnrow">
+            <button className="btn" onClick={() => setResults(null)}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function About() {
   return (
     <div>
@@ -2701,11 +2941,11 @@ function About() {
       <div className="card about">
         <img src="/icon.png" alt="OS Cleaner" className="aboutlogo" />
         <h2>OS Cleaner</h2>
-        <p className="muted">by Don Pely · v0.7.0 · MIT License</p>
+        <p className="muted">by Don Pely · v0.8.0 · MIT License</p>
         <p>
-          A cross-platform system cleaner and disk analyzer. v0.7 removes
-          stale drivers only when no hardware uses them, and clears app
-          leftovers with registry backup first.
+          A cross-platform system cleaner and disk analyzer. v0.8 updates
+          installed apps through winget on Windows and Homebrew on macOS,
+          only after you approve each one.
         </p>
         <button
           className="btn"

@@ -1115,6 +1115,15 @@ tr.picked td {
   --bg2: #fef3c7;
 }
 
+/* ---------- v0.8: updater theme ---------- */
+.theme-updater {
+  --accent: #0284c7;
+  --accent2: #0ea5e9;
+  --accent-rgb: 2, 132, 199;
+  --bg1: #f0f9ff;
+  --bg2: #e0f2fe;
+}
+
 /* ---------- v0.6: monitors theme ---------- */
 .theme-monitors {
   --accent: #16a34a;
