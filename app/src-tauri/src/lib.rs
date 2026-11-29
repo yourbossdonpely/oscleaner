@@ -1915,6 +1915,391 @@ fn remove_leftover_keys(keys: Vec<String>) -> Result<TrashReport, String> {
     }
 }
 
+// ---- Container bases (v0.10): orphaned docker/podman images ----
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerImage {
+    id: String,
+    repository: String,
+    tag: String,
+    size: u64,
+    size_text: String,
+    used: bool,
+    dangling: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerReport {
+    engine: String,
+    images: Vec<ContainerImage>,
+    reclaimable: u64,
+    note: String,
+}
+
+/// Parse docker-style human sizes ("3.79GB", "116MB"). Approximate.
+fn parse_human_size(text: &str) -> u64 {
+    let t = text.trim();
+    if t.eq_ignore_ascii_case("n/a") || t.is_empty() {
+        return 0;
+    }
+    let cut = t
+        .find(|c: char| c.is_ascii_alphabetic())
+        .unwrap_or(t.len());
+    let num: f64 = t[..cut].trim().parse().unwrap_or(0.0);
+    if num <= 0.0 {
+        return 0;
+    }
+    let unit = t[cut..].trim().to_ascii_lowercase();
+    let mult: f64 = match unit.as_str() {
+        "b" => 1.0,
+        "k" | "kb" | "kib" => 1024.0,
+        "m" | "mb" | "mib" => 1024.0 * 1024.0,
+        "g" | "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return 0,
+    };
+    (num * mult) as u64
+}
+
+/// Parse `docker images --format '{{json .}}'` (one object per line).
+/// Bad lines are skipped, never fatal.
+fn parse_docker_images(text: &str) -> Vec<ContainerImage> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || !t.starts_with('{') {
+            continue;
+        }
+        let v: serde_json::Value = match serde_json::from_str(t) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let strf = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let repository = strf("Repository");
+        let id = strf("ID");
+        if repository.is_empty() || id.is_empty() {
+            continue;
+        }
+        let containers: i64 = strf("Containers").parse().unwrap_or(0);
+        let size_text = strf("Size");
+        out.push(ContainerImage {
+            id,
+            tag: strf("Tag"),
+            size: parse_human_size(&size_text),
+            size_text,
+            used: containers != 0,
+            dangling: repository == "<none>",
+            repository,
+        });
+    }
+    out.sort_by(|a, b| b.size.cmp(&a.size));
+    out
+}
+
+fn detect_engine() -> Option<&'static str> {
+    for eng in ["docker", "podman"] {
+        let ok = std::process::Command::new(eng)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok {
+            return Some(eng);
+        }
+    }
+    None
+}
+
+fn list_images(engine: &str) -> Result<Vec<ContainerImage>, String> {
+    let out = std::process::Command::new(engine)
+        .args(["images", "--format", "{{json .}}"])
+        .output()
+        .map_err(|e| format!("{engine} didn't run: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("{engine} images failed: {}", tail(&err, 400)));
+    }
+    Ok(parse_docker_images(
+        &String::from_utf8_lossy(&out.stdout),
+    ))
+}
+
+#[tauri::command]
+fn scan_containers() -> Result<ContainerReport, String> {
+    let engine = match detect_engine() {
+        Some(e) => e,
+        None => {
+            return Ok(ContainerReport {
+                engine: "none".to_string(),
+                images: Vec::new(),
+                reclaimable: 0,
+                note: "Neither docker nor podman was found on this machine.".to_string(),
+            })
+        }
+    };
+    let images = list_images(engine)?;
+    let reclaimable: u64 = images.iter().filter(|i| !i.used).map(|i| i.size).sum();
+    Ok(ContainerReport {
+        engine: engine.to_string(),
+        images,
+        reclaimable,
+        note: String::new(),
+    })
+}
+
+enum RemovalGate<'a> {
+    Gone,
+    Refused(&'a ContainerImage),
+    Allowed(&'a ContainerImage),
+}
+
+/// Pure removal gate: gone / used-refused / ok-to-remove.
+fn removal_gate<'a>(id: &str, live: &'a [ContainerImage]) -> RemovalGate<'a> {
+    match live.iter().find(|i| i.id == id || i.id.starts_with(id)) {
+        None => RemovalGate::Gone,
+        Some(img) if img.used => RemovalGate::Refused(img),
+        Some(img) => RemovalGate::Allowed(img),
+    }
+}
+
+#[tauri::command]
+fn remove_images(ids: Vec<String>) -> Result<TrashReport, String> {
+    if ids.is_empty() {
+        return Err("Nothing selected.".to_string());
+    }
+    let engine = detect_engine().ok_or_else(|| "No container engine found.".to_string())?;
+    // Re-list at execution time: refuse anything now used or already gone.
+    let live = list_images(engine)?;
+    let mut results: Vec<TrashItem> = Vec::with_capacity(ids.len());
+    let (mut ok_n, mut fail_n) = (0u64, 0u64);
+    for id in ids.iter().take(200) {
+        let entry = match removal_gate(id, &live) {
+            RemovalGate::Gone => TrashItem {
+                path: id.clone(),
+                ok: false,
+                error: "Already gone.".to_string(),
+            },
+            RemovalGate::Refused(img) => TrashItem {
+                path: format!("{}:{}", img.repository, img.tag),
+                ok: false,
+                error: "Refusing: still used by a container.".to_string(),
+            },
+            RemovalGate::Allowed(img) => {
+                let label = format!("{}:{} ({})", img.repository, img.tag, img.id);
+                match std::process::Command::new(engine)
+                    .args(["rmi", &img.id])
+                    .output()
+                {
+                    Ok(o) if o.status.success() => TrashItem {
+                        path: label,
+                        ok: true,
+                        error: String::new(),
+                    },
+                    Ok(o) => {
+                        let msg = format!(
+                            "{}\n{}",
+                            String::from_utf8_lossy(&o.stdout),
+                            String::from_utf8_lossy(&o.stderr)
+                        );
+                        TrashItem {
+                            path: label,
+                            ok: false,
+                            error: tail(&msg, 400),
+                        }
+                    }
+                    Err(e) => TrashItem {
+                        path: label,
+                        ok: false,
+                        error: e.to_string(),
+                    },
+                }
+            }
+        };
+        if entry.ok {
+            ok_n += 1;
+        } else {
+            fail_n += 1;
+        }
+        results.push(entry);
+    }
+    Ok(TrashReport {
+        results,
+        trashed: ok_n,
+        failed: fail_n,
+    })
+}
+
+// ---- Similar images (v0.10): perceptual-hash grouping ----
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarFile {
+    path: String,
+    size: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarGroup {
+    hash: String,
+    files: Vec<SimilarFile>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarReport {
+    dir: String,
+    groups: Vec<SimilarGroup>,
+    scanned: u64,
+    errors: u64,
+    truncated: bool,
+}
+
+fn is_image_file(name: &str) -> bool {
+    matches!(
+        name.to_lowercase().rsplit('.').next().unwrap_or(""),
+        "jpg" | "jpeg" | "png" | "bmp" | "gif" | "webp"
+    )
+}
+
+/// 64-bit difference hash: 9x8 grayscale, bit set when a pixel is
+/// brighter than its left neighbor. Near-identical pictures land
+/// within a few bits of each other.
+fn dhash(img: &image::GrayImage) -> u64 {
+    let small = image::imageops::resize(img, 9, 8, image::imageops::FilterType::Triangle);
+    let mut h = 0u64;
+    for y in 0..8 {
+        for x in 0..8 {
+            h <<= 1;
+            if small.get_pixel(x + 1, y)[0] > small.get_pixel(x, y)[0] {
+                h |= 1;
+            }
+        }
+    }
+    h
+}
+
+fn hash_image(path: &Path) -> Option<u64> {
+    let img = image::open(path).ok()?;
+    Some(dhash(&img.to_luma8()))
+}
+
+const SIMILAR_CAP: usize = 5000;
+const SIMILAR_DIST: u32 = 5;
+
+fn group_hashes(hashes: &[(u64, SimilarFile)]) -> Vec<SimilarGroup> {
+    let n = hashes.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if (hashes[i].0 ^ hashes[j].0).count_ones() <= SIMILAR_DIST {
+                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                if ri != rj {
+                    parent[ri] = rj;
+                }
+            }
+        }
+    }
+    let mut acc: HashMap<usize, Vec<(u64, SimilarFile)>> = HashMap::new();
+    for (k, (h, f)) in hashes.iter().enumerate() {
+        acc.entry(find(&mut parent, k))
+            .or_default()
+            .push((*h, f.clone()));
+    }
+    let mut out: Vec<SimilarGroup> = acc
+        .into_values()
+        .filter(|g| g.len() >= 2)
+        .map(|mut g| {
+            g.sort_by(|a, b| b.1.size.cmp(&a.1.size));
+            SimilarGroup {
+                hash: format!("{:016x}", g[0].0),
+                files: g.into_iter().map(|(_, f)| f).collect(),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        let sa: u64 = a.files.iter().map(|f| f.size).sum();
+        let sb: u64 = b.files.iter().map(|f| f.size).sum();
+        sb.cmp(&sa)
+    });
+    out
+}
+
+fn scan_similar_dir(dir: &Path) -> SimilarReport {
+    let mut hashes = Vec::new();
+    let mut errors = 0u64;
+    let mut truncated = false;
+    for entry in WalkDir::new(dir)
+        .min_depth(1)
+        .follow_links(false)
+        .into_iter()
+    {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => {
+                errors += 1;
+                continue;
+            }
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if !is_image_file(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        if hashes.len() >= SIMILAR_CAP {
+            truncated = true;
+            break;
+        }
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        match hash_image(&entry.path()) {
+            Some(h) => hashes.push((
+                h,
+                SimilarFile {
+                    path: entry.path().to_string_lossy().into_owned(),
+                    size,
+                },
+            )),
+            None => errors += 1,
+        }
+    }
+    let scanned = hashes.len() as u64;
+    let groups = group_hashes(&hashes);
+    SimilarReport {
+        dir: dir.to_string_lossy().into_owned(),
+        groups,
+        scanned,
+        errors,
+        truncated,
+    }
+}
+
+#[tauri::command]
+fn find_similar_images(path: String) -> Result<SimilarReport, String> {
+    let root = Path::new(&path);
+    if !root.is_dir() {
+        return Err(format!("Pick a folder: {}", root.display()));
+    }
+    Ok(scan_similar_dir(root))
+}
+
+#[tauri::command]
+fn default_pictures_dir() -> String {
+    home_dir()
+        .join("Pictures")
+        .to_string_lossy()
+        .into_owned()
+}
+
 // ---- Downloads cleaner (v0.9) ----
 
 #[derive(Serialize, Clone)]
@@ -3140,7 +3525,11 @@ pub fn run() {
             scan_downloads,
             scan_startup,
             set_startup_enabled,
-            flush_dns
+            flush_dns,
+            scan_containers,
+            remove_images,
+            find_similar_images,
+            default_pictures_dir
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -3674,5 +4063,125 @@ mod tests {
     #[test]
     fn startup_commands_reject_empty() {
         assert!(set_startup_enabled(Vec::new(), false).is_err());
+    }
+
+    const DOCKER_SAMPLE: &str = concat!(
+        "{\"Repository\":\"isdm-linux-build\",\"Tag\":\"x64\",\"ID\":\"25f824f2d733\",\"Size\":\"3.79GB\",\"Containers\":\"0\"}\n",
+        "{\"Repository\":\"debian\",\"Tag\":\"bookworm-slim\",\"ID\":\"e67eeead736f\",\"Size\":\"116MB\",\"Containers\":\"2\"}\n",
+        "{\"Repository\":\"\\u003cnone\\u003e\",\"Tag\":\"\\u003cnone\\u003e\",\"ID\":\"abc123\",\"Size\":\"12.1MB\",\"Containers\":\"0\"}\n",
+        "not json\n",
+    );
+
+    #[test]
+    fn docker_images_parse() {
+        let imgs = parse_docker_images(DOCKER_SAMPLE);
+        assert_eq!(imgs.len(), 3);
+        assert_eq!(imgs[0].id, "25f824f2d733");
+        assert_eq!(imgs[0].size, (3.79 * 1024.0 * 1024.0 * 1024.0) as u64);
+        assert!(!imgs[0].used && !imgs[0].dangling);
+        assert_eq!(imgs[1].repository, "debian");
+        assert!(imgs[1].used);
+        assert!(imgs[2].dangling);
+        assert_eq!(imgs[2].repository, "<none>");
+    }
+
+    #[test]
+    fn human_sizes_parse() {
+        assert_eq!(parse_human_size("116MB"), 116 * 1024 * 1024);
+        assert_eq!(
+            parse_human_size("1.5gb"),
+            (1.5 * 1024.0 * 1024.0 * 1024.0) as u64
+        );
+        assert_eq!(parse_human_size("2KiB"), 2048);
+        assert_eq!(parse_human_size("42B"), 42);
+        assert_eq!(parse_human_size("N/A"), 0);
+        assert_eq!(parse_human_size("bogus"), 0);
+        assert_eq!(parse_human_size(""), 0);
+    }
+
+    #[test]
+    fn remove_images_rejects_empty() {
+        assert!(remove_images(Vec::new()).is_err());
+    }
+
+    fn test_image(id: &str, used: bool) -> ContainerImage {
+        ContainerImage {
+            id: id.to_string(),
+            repository: "repo".to_string(),
+            tag: "t".to_string(),
+            size: 1,
+            size_text: "1B".to_string(),
+            used,
+            dangling: false,
+        }
+    }
+
+    #[test]
+    fn removal_gate_refuses_used_and_missing() {
+        let live = vec![test_image("aaa111", true), test_image("bbb222", false)];
+        assert!(matches!(
+            removal_gate("aaa111", &live),
+            RemovalGate::Refused(_)
+        ));
+        assert!(matches!(removal_gate("bbb", &live), RemovalGate::Allowed(_)));
+        assert!(matches!(removal_gate("zzz", &live), RemovalGate::Gone));
+    }
+
+    fn paint_split(path: &Path, speck: bool) {
+        let mut img = image::RgbImage::new(64, 64);
+        for (x, _, p) in img.enumerate_pixels_mut() {
+            *p = if x < 32 {
+                image::Rgb([0, 0, 0])
+            } else {
+                image::Rgb([255, 255, 255])
+            };
+        }
+        if speck {
+            img.put_pixel(10, 10, image::Rgb([255, 0, 0]));
+        }
+        img.save(path).unwrap();
+    }
+
+    fn paint_solid(path: &Path) {
+        let mut img = image::RgbImage::new(64, 64);
+        for p in img.pixels_mut() {
+            *p = image::Rgb([128, 128, 128]);
+        }
+        img.save(path).unwrap();
+    }
+
+    #[test]
+    fn dhash_groups_near_and_splits_far() {
+        let dir = std::env::temp_dir().join(format!("oc-test-sim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        paint_split(&dir.join("a.png"), false);
+        paint_split(&dir.join("b.png"), true);
+        paint_solid(&dir.join("c.png"));
+        paint_split(&dir.join("q.jpg"), false);
+        fs::write(dir.join("bad.png"), b"not a png").unwrap();
+        fs::write(dir.join("note.txt"), "ignored").unwrap();
+        assert!(is_image_file("P.JPG") && !is_image_file("note.txt"));
+        let ha = hash_image(&dir.join("a.png")).unwrap();
+        let hb = hash_image(&dir.join("b.png")).unwrap();
+        let hc = hash_image(&dir.join("c.png")).unwrap();
+        let hj = hash_image(&dir.join("q.jpg")).unwrap();
+        assert!(
+            (ha ^ hb).count_ones() <= SIMILAR_DIST,
+            "near-dup distance too big"
+        );
+        assert!(
+            (ha ^ hc).count_ones() > SIMILAR_DIST,
+            "far pair would group"
+        );
+        assert!((ha ^ hj).count_ones() < (ha ^ hc).count_ones());
+        let rep = scan_similar_dir(&dir);
+        assert_eq!(rep.scanned, 4);
+        assert_eq!(rep.errors, 1);
+        assert_eq!(rep.groups.len(), 1);
+        // a, b and the jpeg re-encode land together.
+        assert_eq!(rep.groups[0].files.len(), 3);
+        assert!(!rep.truncated);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

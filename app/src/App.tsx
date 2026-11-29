@@ -175,7 +175,42 @@ interface StartupReport {
   note: string;
 }
 
-type View = "care" | "disk" | "clutter" | "monitors" | "orphans" | "sweep" | "drivers" | "appx" | "component" | "leftovers" | "updater" | "perf" | "downloads" | "about";
+interface ContainerImage {
+  id: string;
+  repository: string;
+  tag: string;
+  size: number;
+  sizeText: string;
+  used: boolean;
+  dangling: boolean;
+}
+
+interface ContainerReport {
+  engine: string;
+  images: ContainerImage[];
+  reclaimable: number;
+  note: string;
+}
+
+interface SimilarFile {
+  path: string;
+  size: number;
+}
+
+interface SimilarGroup {
+  hash: string;
+  files: SimilarFile[];
+}
+
+interface SimilarReport {
+  dir: string;
+  groups: SimilarGroup[];
+  scanned: number;
+  errors: number;
+  truncated: boolean;
+}
+
+type View = "care" | "disk" | "clutter" | "monitors" | "orphans" | "sweep" | "drivers" | "appx" | "component" | "leftovers" | "updater" | "perf" | "downloads" | "containers" | "similar" | "about";
 
 function fmtBytes(n: number): string {
   if (!Number.isFinite(n) || n < 0) return "—";
@@ -226,6 +261,8 @@ const THEMES: Record<View, string> = {
   updater: "theme-updater",
   perf: "theme-perf",
   downloads: "theme-downloads",
+  containers: "theme-containers",
+  similar: "theme-similar",
   about: "theme-about",
 };
 
@@ -333,11 +370,13 @@ export default function App() {
           <NavBtn id="updater" view={view} setView={setView} label="App Updater" icon="⬆" />
           <NavBtn id="perf" view={view} setView={setView} label="Performance" icon="⚡" />
           <NavBtn id="downloads" view={view} setView={setView} label="Downloads" icon="⬇" />
+          <NavBtn id="containers" view={view} setView={setView} label="Containers" icon="◈" />
+          <NavBtn id="similar" view={view} setView={setView} label="Similar Images" icon="❏" />
           <div className="cap">APP</div>
           <NavBtn id="about" view={view} setView={setView} label="About" icon="ⓘ" />
         </nav>
         <div className="sidefoot">
-          <span>v0.9.0 · performance</span>
+          <span>v0.10.0 · containers</span>
           <button className="themebtn" onClick={toggleDark} title="Toggle dark mode">
             {dark ? "☀" : "◐"}
           </button>
@@ -357,6 +396,8 @@ export default function App() {
         {view === "updater" && <UpdaterScreen />}
         {view === "perf" && <PerfScreen />}
         {view === "downloads" && <DownloadsScreen />}
+        {view === "containers" && <ContainersScreen />}
+        {view === "similar" && <SimilarScreen />}
         {view === "about" && <About />}
       </main>
       </div>
@@ -3445,6 +3486,391 @@ function DownloadsScreen() {
   );
 }
 
+function ContainersScreen() {
+  const [report, setReport] = useState<ContainerReport | null>(null);
+  const [sel, setSel] = useState<Set<string>>(new Set());
+  const [confirming, setConfirming] = useState(false);
+  const [rep, setRep] = useState<TrashReport | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function runScan() {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    setRep(null);
+    setConfirming(false);
+    try {
+      setReport(await invoke<ContainerReport>("scan_containers"));
+      setSel(new Set());
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function toggle(id: string) {
+    const c = new Set(sel);
+    if (c.has(id)) c.delete(id);
+    else c.add(id);
+    setSel(c);
+  }
+
+  const byId = new Map((report?.images ?? []).map((i) => [i.id, i]));
+
+  async function doRemove() {
+    const ids = [...sel];
+    if (ids.length === 0 || busy) return;
+    setBusy(true);
+    try {
+      const r = await invoke<TrashReport>("remove_images", { ids });
+      setRep(r);
+      setConfirming(false);
+      setSel(new Set());
+      setReport(await invoke<ContainerReport>("scan_containers"));
+    } catch (e) {
+      setError(errText(e));
+      setConfirming(false);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div>
+      <div className="topbar">
+        <div>
+          <h1>Containers</h1>
+          <p>Unused container images and orphaned build layers.</p>
+        </div>
+        <span className="vtag">v0.10</span>
+      </div>
+      <div className="card hero">
+        <div className="scanrow">
+          <button className="btn primary" onClick={() => void runScan()} disabled={busy}>
+            {busy && !confirming ? "Scanning…" : "Scan images"}
+          </button>
+          {report && report.engine !== "none" && (
+            <>
+              <span className="badge">via {report.engine}</span>
+              <span className="badge warn">{fmtBytes(report.reclaimable)} unused</span>
+            </>
+          )}
+        </div>
+        <p className="muted small">
+          Only images no container uses can be removed — images in use are
+          refused. Removed images can be pulled or rebuilt again.
+        </p>
+        {error !== "" && <div className="err">{error}</div>}
+      </div>
+      {report && report.engine === "none" && (
+        <div className="card note">{report.note}</div>
+      )}
+      {report && report.engine !== "none" && report.images.length === 0 && (
+        <div className="card note">No images found. 🎉</div>
+      )}
+      {report && report.images.length > 0 && (
+        <div className="card">
+          <h2>Images ({report.images.length})</h2>
+          <table className="dtable">
+            <thead>
+              <tr>
+                <th className="checkcol" />
+                <th>Image</th>
+                <th>Size</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {report.images.slice(0, 200).map((i) => (
+                <tr key={i.id} className={sel.has(i.id) ? "picked" : ""}>
+                  <td>
+                    <input
+                      type="checkbox"
+                      className="check"
+                      checked={sel.has(i.id)}
+                      onChange={() => toggle(i.id)}
+                      disabled={i.used}
+                      aria-label={`Select ${i.repository}:${i.tag}`}
+                    />
+                  </td>
+                  <td>
+                    <span className="fname" title={i.id}>
+                      {i.dangling ? "<dangling>" : `${i.repository}:${i.tag}`}
+                    </span>
+                  </td>
+                  <td>
+                    <span className="fname">{i.sizeText}</span>
+                  </td>
+                  <td>
+                    {i.used ? (
+                      <span className="badge">in use</span>
+                    ) : i.dangling ? (
+                      <span className="badge warn">dangling</span>
+                    ) : (
+                      <span className="badge warn">unused</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {!confirming && sel.size > 0 && (
+            <div className="btnrow">
+              <button
+                className="btn danger"
+                onClick={() => {
+                  setRep(null);
+                  setConfirming(true);
+                }}
+                disabled={busy}
+              >
+                Remove selected ({sel.size})
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {confirming && (
+        <div className="card">
+          <h2>Remove {sel.size} {sel.size === 1 ? "image" : "images"}?</h2>
+          <p className="muted">
+            This permanently deletes the images from the engine (there is no
+            recycle bin for images). Anything still used by a container is
+            refused automatically.
+          </p>
+          <div className="modallist">
+            {[...sel].map((id) => (
+              <div key={id} className="modpath" title={id}>
+                {(() => {
+                  const i = byId.get(id);
+                  return i ? `${i.repository}:${i.tag} (${i.sizeText})` : id;
+                })()}
+              </div>
+            ))}
+          </div>
+          <div className="modalbtns">
+            <button className="btn" onClick={() => setConfirming(false)} disabled={busy}>
+              Cancel
+            </button>
+            <button className="btn danger" onClick={() => void doRemove()} disabled={busy}>
+              {busy ? "Removing…" : `Remove ${sel.size}`}
+            </button>
+          </div>
+        </div>
+      )}
+      {rep !== null && (
+        <div className="card">
+          <h2>{rep.failed === 0 ? "Done" : "Finished with errors"}</h2>
+          <div className="modallist">
+            {rep.results.map((r) => (
+              <div
+                key={r.path}
+                className={r.ok ? "modok" : "moderr"}
+                title={r.ok ? r.path : `${r.path} — ${r.error}`}
+              >
+                {r.ok ? "✓ " : "✗ "}
+                {r.path}
+                {r.ok ? "" : ` — ${r.error}`}
+              </div>
+            ))}
+          </div>
+          <div className="btnrow">
+            <button className="btn" onClick={() => setRep(null)}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SimilarScreen() {
+  const [dir, setDir] = useState("");
+  const [report, setReport] = useState<SimilarReport | null>(null);
+  const [sel, setSel] = useState<Set<string>>(new Set());
+  const [confirming, setConfirming] = useState(false);
+  const [rep, setRep] = useState<TrashReport | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    invoke<string>("default_pictures_dir")
+      .then((d) => setDir(d))
+      .catch(() => {});
+  }, []);
+
+  async function runScan() {
+    if (busy || dir.trim() === "") return;
+    setBusy(true);
+    setError("");
+    setRep(null);
+    setConfirming(false);
+    try {
+      setReport(await invoke<SimilarReport>("find_similar_images", { path: dir.trim() }));
+      setSel(new Set());
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function toggle(path: string) {
+    const c = new Set(sel);
+    if (c.has(path)) c.delete(path);
+    else c.add(path);
+    setSel(c);
+  }
+
+  function selectRest(group: SimilarGroup) {
+    // Keep the largest (first), select everything else.
+    const c = new Set(sel);
+    for (const f of group.files.slice(1)) c.add(f.path);
+    setSel(c);
+  }
+
+  const selBytes = (report?.groups ?? [])
+    .flatMap((g) => g.files)
+    .filter((f) => sel.has(f.path))
+    .reduce((a, f) => a + f.size, 0);
+
+  async function doTrash() {
+    const paths = [...sel];
+    if (paths.length === 0 || busy) return;
+    setBusy(true);
+    try {
+      const r = await invoke<TrashReport>("trash_delete", { paths });
+      setRep(r);
+      setConfirming(false);
+      setSel(new Set());
+      setReport(await invoke<SimilarReport>("find_similar_images", { path: dir.trim() }));
+    } catch (e) {
+      setError(errText(e));
+      setConfirming(false);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function closeModal() {
+    setConfirming(false);
+    setRep(null);
+    setSel(new Set());
+  }
+
+  return (
+    <div>
+      <div className="topbar">
+        <div>
+          <h1>Similar Images</h1>
+          <p>Near-duplicate photos grouped by perceptual hash.</p>
+        </div>
+        <span className="vtag">v0.10</span>
+      </div>
+      <div className="card hero">
+        <div className="scanrow">
+          <input
+            className="pathinput"
+            value={dir}
+            onChange={(e) => setDir(e.target.value)}
+            placeholder="Folder to scan"
+            aria-label="Folder to scan"
+          />
+          <button className="btn primary" onClick={() => void runScan()} disabled={busy}>
+            {busy && !confirming ? "Scanning…" : "Find similar"}
+          </button>
+        </div>
+        <p className="muted small">
+          Images that look the same land in one group — keep the best, trash
+          the rest to the recycle bin.
+        </p>
+        {error !== "" && <div className="err">{error}</div>}
+      </div>
+      {report && (
+        <div className="card">
+          <h2>
+            Groups ({report.groups.length}) · {fmtInt(report.scanned)} scanned
+            {report.errors > 0 ? ` · ${report.errors} unreadable` : ""}
+          </h2>
+          {report.truncated && (
+            <p className="muted small">Capped at 5000 images — scan a smaller folder.</p>
+          )}
+          {report.groups.length === 0 ? (
+            <p className="muted">No similar images found. 🎉</p>
+          ) : (
+            report.groups.slice(0, 100).map((g, gi) => (
+              <div key={g.hash + gi} className="fixgroup">
+                <div className="scanrow">
+                  <strong>
+                    Group {gi + 1} ({g.files.length})
+                  </strong>
+                  <button className="btn" onClick={() => selectRest(g)}>
+                    Select all but largest
+                  </button>
+                </div>
+                <table className="dtable">
+                  <tbody>
+                    {g.files.map((f, fi) => (
+                      <tr key={f.path} className={sel.has(f.path) ? "picked" : ""}>
+                        <td className="checkcol">
+                          <input
+                            type="checkbox"
+                            className="check"
+                            checked={sel.has(f.path)}
+                            onChange={() => toggle(f.path)}
+                            aria-label={`Select ${f.path.split(/[/\\]/).pop()}`}
+                          />
+                        </td>
+                        <td>
+                          <span className="fname" title={f.path}>
+                            {fi === 0 ? "★ " : ""}
+                            {f.path.split(/[/\\]/).pop()}
+                          </span>
+                        </td>
+                        <td>
+                          <span className="muted small">{fmtBytes(f.size)}</span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ))
+          )}
+          {!confirming && sel.size > 0 && (
+            <div className="btnrow">
+              <button
+                className="btn danger"
+                onClick={() => {
+                  setRep(null);
+                  setConfirming(true);
+                }}
+                disabled={busy}
+              >
+                Trash selected ({sel.size}, {fmtBytes(selBytes)})
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {confirming && (
+        <ConfirmModal
+          paths={[...sel]}
+          bytes={selBytes}
+          busy={busy}
+          report={rep}
+          action="trash"
+          onConfirm={() => void doTrash()}
+          onClose={closeModal}
+        />
+      )}
+    </div>
+  );
+}
+
 function About() {
   return (
     <div>
@@ -3457,11 +3883,11 @@ function About() {
       <div className="card about">
         <img src="/icon.png" alt="OS Cleaner" className="aboutlogo" />
         <h2>OS Cleaner</h2>
-        <p className="muted">by Don Pely · v0.9.0 · MIT License</p>
+        <p className="muted">by Don Pely · v0.10.0 · MIT License</p>
         <p>
-          A cross-platform system cleaner and disk analyzer. v0.9 manages
-          startup programs with backup-first disable, flushes DNS, and
-          cleans Downloads with trash-first removal.
+          A cross-platform system cleaner and disk analyzer. v0.10 removes
+          unused container images (in-use ones are refused) and groups
+          near-duplicate photos for trash-first cleanup.
         </p>
         <button
           className="btn"

@@ -1141,6 +1141,23 @@ tr.picked td {
   --bg2: #ccfbf1;
 }
 
+/* ---------- v0.10: containers + similar themes ---------- */
+.theme-containers {
+  --accent: #65a30d;
+  --accent2: #84cc16;
+  --accent-rgb: 101, 163, 13;
+  --bg1: #f7fee7;
+  --bg2: #ecfccb;
+}
+
+.theme-similar {
+  --accent: #57534e;
+  --accent2: #a8a29e;
+  --accent-rgb: 87, 83, 78;
+  --bg1: #fafaf9;
+  --bg2: #e7e5e4;
+}
+
 /* ---------- v0.6: monitors theme ---------- */
 .theme-monitors {
   --accent: #16a34a;
