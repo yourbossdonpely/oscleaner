@@ -27,9 +27,9 @@ real cleanups: [bloat.md](./bloat.md) is the full session log this app grew out 
 
 | Platform | File |
 |----------|------|
-| Windows | [`Setup exe`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.10.0/OS.Cleaner_0.10.0_x64-setup.exe) (NSIS installer) · [`MSI`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.10.0/OS.Cleaner_0.10.0_x64_en-US.msi) |
-| macOS (Intel + Apple Silicon) | [`DMG`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.10.0/OS.Cleaner_0.10.0_universal.dmg) (universal, ad-hoc signed) |
-| Linux | [`AppImage`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.10.0/OS.Cleaner_0.10.0_amd64.AppImage) · [`DEB`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.10.0/OS.Cleaner_0.10.0_amd64.deb) · [`RPM`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.10.0/OS.Cleaner-0.10.0-1.x86_64.rpm) |
+| Windows | [`Setup exe`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.11.0/OS.Cleaner_0.11.0_x64-setup.exe) (NSIS installer) · [`MSI`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.11.0/OS.Cleaner_0.11.0_x64_en-US.msi) |
+| macOS (Intel + Apple Silicon) | [`DMG`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.11.0/OS.Cleaner_0.11.0_universal.dmg) (universal, ad-hoc signed) |
+| Linux | [`AppImage`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.11.0/OS.Cleaner_0.11.0_amd64.AppImage) · [`DEB`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.11.0/OS.Cleaner_0.11.0_amd64.deb) · [`RPM`](https://github.com/yourbossdonpely/oscleaner/releases/download/v0.11.0/OS.Cleaner-0.11.0-1.x86_64.rpm) |
 
 All releases live on the [releases page](https://github.com/yourbossdonpely/oscleaner/releases).
 
@@ -58,6 +58,8 @@ All releases live on the [releases page](https://github.com/yourbossdonpely/oscl
 ![Downloads screen](docs/screenshots/v0.9-downloads.png)
 ![Containers screen](docs/screenshots/v0.10-containers.png)
 ![Similar images screen](docs/screenshots/v0.10-similar.png)
+![Cloud folders screen](docs/screenshots/v0.11-cloud.png)
+![Privacy screen](docs/screenshots/v0.11-privacy.png)
 
 ## Features
 
@@ -88,8 +90,8 @@ All releases live on the [releases page](https://github.com/yourbossdonpely/oscl
 | Downloads cleaner | ✅ v0.9 | Age/kind filters, trash-first removal |
 | Container bases | ✅ v0.10 | Unused docker/podman images, in-use refused |
 | Similar images | ✅ v0.10 | dHash groups, keep-best + trash-first |
-| Cloud folders | ⬜ planned | Sync-root size + duplicates |
-| Privacy cleaner | ⬜ planned | Browser caches, closed-browser guard |
+| Cloud folders | ✅ v0.11 | Sync-root size + duplicates |
+| Privacy cleaner | ✅ v0.11 | Browser caches, closed-browser guard |
 | Mail attachments | ⬜ planned | Large-attachment report, mailbox untouched |
 | Auto-update | ⬜ planned | Signed updates, needs certs |
 
@@ -248,8 +250,9 @@ Duplicate skill ids exist, so load by full path:
 8. (done in v0.8.0) App updater: winget/brew scan + approve-first updates.
 9. (done in v0.9.0) Performance tasks + downloads cleaner.
 10. (done in v0.10.0) Container bases + similar images.
-11. (next, v0.11) Cloud folders + privacy cleaner.
-12. Mail attachments report; beta dogfood; stores. Auto-update with signing keys once certs exist.
+11. (done in v0.11.0) Cloud folders + privacy cleaner.
+12. (next, v0.12) Mail attachments report.
+13. Beta: dogfood on real machines; stores. Auto-update with signing keys once certs exist.
 
 ## 6. Legal notes (do not skip)
 

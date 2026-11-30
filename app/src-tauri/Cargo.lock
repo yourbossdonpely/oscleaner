@@ -2720,7 +2720,7 @@ dependencies = [
 
 [[package]]
 name = "os-cleaner"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "blake3",
  "image",

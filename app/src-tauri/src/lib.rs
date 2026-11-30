@@ -1915,6 +1915,373 @@ fn remove_leftover_keys(keys: Vec<String>) -> Result<TrashReport, String> {
     }
 }
 
+// ---- Cloud folders (v0.11): sync-root detection ----
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudRoot {
+    name: String,
+    path: String,
+}
+
+fn cloud_candidates() -> Vec<(&'static str, PathBuf)> {
+    let home = home_dir();
+    let mut v = Vec::new();
+    let onedrive = std::env::var("OneDrive")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home.join("OneDrive"));
+    v.push(("OneDrive", onedrive));
+    v.push(("Dropbox", home.join("Dropbox")));
+    v.push(("Google Drive", home.join("Google Drive")));
+    v.push(("Google Drive", home.join("My Drive")));
+    #[cfg(windows)]
+    v.push(("iCloud Drive", home.join("iCloudDrive")));
+    #[cfg(target_os = "macos")]
+    {
+        v.push((
+            "iCloud Drive",
+            home.join("Library")
+                .join("Mobile Documents")
+                .join("com~apple~CloudDocs"),
+        ));
+    }
+    v
+}
+
+#[tauri::command]
+fn scan_cloud_roots() -> Vec<CloudRoot> {
+    cloud_candidates()
+        .into_iter()
+        .filter(|(_, p)| p.is_dir())
+        .map(|(name, p)| CloudRoot {
+            name: name.to_string(),
+            path: p.to_string_lossy().into_owned(),
+        })
+        .collect()
+}
+
+// ---- Privacy cleaner (v0.11): browser caches + cookies/history ----
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyProfile {
+    browser: String,
+    browser_name: String,
+    profile: String,
+    running: bool,
+    cache_bytes: u64,
+    cookies_bytes: u64,
+    history_bytes: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyReport {
+    profiles: Vec<PrivacyProfile>,
+    note: String,
+}
+
+#[derive(Deserialize)]
+pub struct PrivacyItem {
+    browser: String,
+    profile: String,
+    kinds: Vec<String>,
+}
+
+fn browser_data_roots() -> Vec<(String, String, PathBuf)> {
+    // (id, display name, root dir). Firefox roots point at the Profiles dir.
+    #[cfg(windows)]
+    {
+        let local = std::env::var("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+        let roaming = std::env::var("APPDATA").map(PathBuf::from).unwrap_or_default();
+        vec![
+            ("chrome".to_string(), "Chrome".to_string(), local.join("Google").join("Chrome").join("User Data")),
+            ("edge".to_string(), "Edge".to_string(), local.join("Microsoft").join("Edge").join("User Data")),
+            ("brave".to_string(), "Brave".to_string(), local.join("BraveSoftware").join("Brave-Browser").join("User Data")),
+            ("firefox".to_string(), "Firefox".to_string(), roaming.join("Mozilla").join("Firefox").join("Profiles")),
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = home_dir();
+        let app = home.join("Library").join("Application Support");
+        vec![
+            ("chrome".to_string(), "Chrome".to_string(), app.join("Google").join("Chrome")),
+            ("edge".to_string(), "Edge".to_string(), app.join("Microsoft Edge")),
+            ("brave".to_string(), "Brave".to_string(), app.join("BraveSoftware").join("Brave-Browser")),
+            ("firefox".to_string(), "Firefox".to_string(), app.join("Firefox").join("Profiles")),
+        ]
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let home = home_dir();
+        let cfg = home.join(".config");
+        vec![
+            ("chrome".to_string(), "Chrome".to_string(), cfg.join("google-chrome")),
+            ("edge".to_string(), "Edge".to_string(), cfg.join("microsoft-edge")),
+            ("brave".to_string(), "Brave".to_string(), cfg.join("BraveSoftware").join("Brave-Browser")),
+            ("firefox".to_string(), "Firefox".to_string(), home.join(".mozilla").join("firefox")),
+        ]
+    }
+}
+
+fn browser_proc_words(browser: &str) -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        match browser {
+            "chrome" => &["chrome.exe"],
+            "edge" => &["msedge.exe"],
+            "brave" => &["brave.exe"],
+            "firefox" => &["firefox.exe"],
+            _ => &[],
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match browser {
+            "chrome" => &["google chrome"],
+            "edge" => &["microsoft edge"],
+            "brave" => &["brave browser"],
+            "firefox" => &["firefox"],
+            _ => &[],
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        match browser {
+            "chrome" => &["chrome", "chromium"],
+            "edge" => &["msedge"],
+            "brave" => &["brave"],
+            "firefox" => &["firefox"],
+            _ => &[],
+        }
+    }
+}
+
+fn process_matches(proc_name: &str, words: &[&str]) -> bool {
+    let n = proc_name.to_lowercase();
+    words.iter().any(|w| n.contains(w))
+}
+
+fn running_browsers() -> Result<HashSet<String>, String> {
+    let mut sys =
+        sysinfo::System::new().map_err(|e| format!("Cannot list processes: {e}"))?;
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let names: Vec<String> = sys
+        .processes()
+        .values()
+        .map(|p| p.name().to_string_lossy().into_owned())
+        .collect();
+    let mut out = HashSet::new();
+    for id in ["chrome", "edge", "brave", "firefox"] {
+        let words = browser_proc_words(id);
+        if names.iter().any(|n| process_matches(n, words)) {
+            out.insert(id.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn file_size(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Self-describing profiles: a subdir counts when it holds cache/cookies/history.
+fn scan_browser_root(
+    id: &str,
+    display: &str,
+    root: &Path,
+    running: bool,
+) -> Vec<PrivacyProfile> {
+    let mut out = Vec::new();
+    let rd = match std::fs::read_dir(root) {
+        Ok(r) => r,
+        Err(_) => return out,
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = match p.file_name().and_then(|n| n.to_str()) {
+            Some(n) => n.to_string(),
+            None => continue,
+        };
+        let (cache_bytes, cookies_bytes, history_bytes) = if id == "firefox" {
+            (
+                dir_size(&p.join("cache2")),
+                file_size(&p.join("cookies.sqlite")),
+                file_size(&p.join("places.sqlite")),
+            )
+        } else {
+            (
+                dir_size(&p.join("Cache")),
+                file_size(&p.join("Cookies")),
+                file_size(&p.join("History")),
+            )
+        };
+        if cache_bytes == 0 && cookies_bytes == 0 && history_bytes == 0 {
+            continue;
+        }
+        out.push(PrivacyProfile {
+            browser: id.to_string(),
+            browser_name: display.to_string(),
+            profile: name,
+            running,
+            cache_bytes,
+            cookies_bytes,
+            history_bytes,
+        });
+    }
+    out.sort_by(|a, b| a.profile.to_lowercase().cmp(&b.profile.to_lowercase()));
+    out
+}
+
+fn scan_privacy_in(roots: &[(String, String, PathBuf)], running: &HashSet<String>) -> PrivacyReport {
+    let mut profiles = Vec::new();
+    for (id, display, root) in roots {
+        profiles.extend(scan_browser_root(
+            id,
+            display,
+            root,
+            running.contains(id),
+        ));
+    }
+    PrivacyReport {
+        profiles,
+        note: "Browsers must be closed first — clearing refuses to touch a running browser."
+            .to_string(),
+    }
+}
+
+#[tauri::command]
+fn scan_privacy() -> Result<PrivacyReport, String> {
+    let running = running_browsers()?;
+    Ok(scan_privacy_in(&browser_data_roots(), &running))
+}
+
+fn valid_profile_name(name: &str) -> bool {
+    !(name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(".."))
+}
+
+fn clear_privacy_in(
+    items: &[PrivacyItem],
+    roots: &[(String, String, PathBuf)],
+    running: &HashSet<String>,
+) -> TrashReport {
+    let mut results: Vec<TrashItem> = Vec::new();
+    let (mut ok_n, mut fail_n) = (0u64, 0u64);
+    let mut push = |path: String, ok: bool, error: String| {
+        if ok {
+            ok_n += 1;
+        } else {
+            fail_n += 1;
+        }
+        results.push(TrashItem { path, ok, error });
+    };
+    for item in items.iter().take(200) {
+        let (display, basedir) = match roots.iter().find(|(id, _, _)| id == &item.browser) {
+            Some((_, display, root)) => (display.clone(), root.clone()),
+            None => {
+                push(item.browser.clone(), false, "Unknown browser.".to_string());
+                continue;
+            }
+        };
+        if !valid_profile_name(&item.profile) {
+            push(item.profile.clone(), false, "Refusing suspicious profile.".to_string());
+            continue;
+        }
+        let dir = basedir.join(&item.profile);
+        if !path_inside(&dir, &basedir) {
+            push(item.profile.clone(), false, "Refusing: outside browser data.".to_string());
+            continue;
+        }
+        if running.contains(&item.browser) {
+            push(
+                format!("{display} {}", item.profile),
+                false,
+                format!("Close {display} first — refusing a running browser."),
+            );
+            continue;
+        }
+        for kind in &item.kinds {
+            let label = format!("{display} {} {kind}", item.profile);
+            let r: Result<(), String> = match kind.as_str() {
+                "cache" => {
+                    let c = if item.browser == "firefox" {
+                        dir.join("cache2")
+                    } else {
+                        dir.join("Cache")
+                    };
+                    if c.is_dir() {
+                        match std::fs::remove_dir_all(&c) {
+                            Ok(()) => {
+                                let _ = std::fs::create_dir_all(&c);
+                                Ok(())
+                            }
+                            Err(e) => Err(format!("Cannot clear cache: {e}")),
+                        }
+                    } else {
+                        Ok(())
+                    }
+                }
+                "cookies" => {
+                    let f = if item.browser == "firefox" {
+                        dir.join("cookies.sqlite")
+                    } else {
+                        dir.join("Cookies")
+                    };
+                    if f.is_file() {
+                        match std::fs::remove_file(&f) {
+                            Ok(()) => Ok(()),
+                            Err(e) => Err(format!("Cannot remove cookies: {e}")),
+                        }
+                    } else {
+                        Ok(())
+                    }
+                }
+                "history" => {
+                    let f = if item.browser == "firefox" {
+                        dir.join("places.sqlite")
+                    } else {
+                        dir.join("History")
+                    };
+                    if f.is_file() {
+                        match std::fs::remove_file(&f) {
+                            Ok(()) => Ok(()),
+                            Err(e) => Err(format!("Cannot remove history: {e}")),
+                        }
+                    } else {
+                        Ok(())
+                    }
+                }
+                _ => Err(format!("Unknown kind: {kind}")),
+            };
+            match r {
+                Ok(()) => push(label, true, String::new()),
+                Err(e) => push(label, false, e),
+            }
+        }
+    }
+    TrashReport {
+        results,
+        trashed: ok_n,
+        failed: fail_n,
+    }
+}
+
+#[tauri::command]
+fn clear_privacy(items: Vec<PrivacyItem>) -> Result<TrashReport, String> {
+    if items.is_empty() {
+        return Err("Nothing selected.".to_string());
+    }
+    let running = running_browsers()?;
+    Ok(clear_privacy_in(&items, &browser_data_roots(), &running))
+}
+
 // ---- Container bases (v0.10): orphaned docker/podman images ----
 
 #[derive(Serialize, Clone)]
@@ -3529,7 +3896,10 @@ pub fn run() {
             scan_containers,
             remove_images,
             find_similar_images,
-            default_pictures_dir
+            default_pictures_dir,
+            scan_cloud_roots,
+            scan_privacy,
+            clear_privacy
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -4183,5 +4553,122 @@ mod tests {
         assert_eq!(rep.groups[0].files.len(), 3);
         assert!(!rep.truncated);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_matcher_spots_browsers() {
+        assert!(process_matches("chrome.exe", &["chrome.exe"]));
+        assert!(process_matches("Google Chrome", &["google chrome"]));
+        assert!(!process_matches("notchrome", &["chrome.exe"]));
+        assert!(!process_matches("anything", &[]));
+        for id in ["chrome", "edge", "brave", "firefox"] {
+            assert!(!browser_proc_words(id).is_empty());
+        }
+    }
+
+    fn privacy_fixture(tag: &str) -> (PathBuf, Vec<(String, String, PathBuf)>) {
+        let base = std::env::temp_dir().join(format!("oc-test-pr-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let chrome = base.join("chrome_data");
+        let def = chrome.join("Default");
+        fs::create_dir_all(def.join("Cache")).unwrap();
+        fs::write(def.join("Cache").join("f.bin"), vec![1u8; 100]).unwrap();
+        fs::write(def.join("Cookies"), vec![2u8; 50]).unwrap();
+        fs::write(def.join("History"), vec![3u8; 60]).unwrap();
+        fs::create_dir_all(chrome.join("Profile 1").join("Cache")).unwrap();
+        fs::write(
+            chrome.join("Profile 1").join("Cache").join("x"),
+            vec![4u8; 10],
+        )
+        .unwrap();
+        fs::create_dir_all(chrome.join("System Profile")).unwrap();
+        let ff = base.join("ff_profiles");
+        let prof = ff.join("abc.default");
+        fs::create_dir_all(prof.join("cache2")).unwrap();
+        fs::write(prof.join("cache2").join("y"), vec![5u8; 20]).unwrap();
+        fs::write(prof.join("cookies.sqlite"), vec![6u8; 5]).unwrap();
+        fs::write(prof.join("places.sqlite"), vec![7u8; 6]).unwrap();
+        let roots = vec![
+            ("chrome".to_string(), "Chrome".to_string(), chrome),
+            ("firefox".to_string(), "Firefox".to_string(), ff),
+        ];
+        (base, roots)
+    }
+
+    #[test]
+    fn privacy_scan_finds_self_describing_profiles() {
+        let (base, roots) = privacy_fixture("scan");
+        let mut running = HashSet::new();
+        running.insert("firefox".to_string());
+        let rep = scan_privacy_in(&roots, &running);
+        assert_eq!(rep.profiles.len(), 3);
+        let def = rep.profiles.iter().find(|p| p.profile == "Default").unwrap();
+        assert_eq!(def.cache_bytes, 100);
+        assert_eq!(def.cookies_bytes, 50);
+        assert_eq!(def.history_bytes, 60);
+        assert!(!def.running);
+        let ff = rep.profiles.iter().find(|p| p.browser == "firefox").unwrap();
+        assert_eq!(ff.profile, "abc.default");
+        assert_eq!(ff.cache_bytes, 20);
+        assert_eq!(ff.cookies_bytes, 5);
+        assert_eq!(ff.history_bytes, 6);
+        assert!(ff.running);
+        assert!(rep.profiles.iter().all(|p| p.profile != "System Profile"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn privacy_clear_guards_and_clears() {
+        let (base, roots) = privacy_fixture("clear");
+        let mk = |browser: &str, profile: &str, kinds: &[&str]| PrivacyItem {
+            browser: browser.to_string(),
+            profile: profile.to_string(),
+            kinds: kinds.iter().map(|k| k.to_string()).collect(),
+        };
+        // Running browser: refused, files untouched.
+        let mut running = HashSet::new();
+        running.insert("chrome".to_string());
+        let r = clear_privacy_in(
+            &[mk("chrome", "Default", &["cache"])],
+            &roots,
+            &running,
+        );
+        assert_eq!(r.failed, 1);
+        assert!(roots[0].2.join("Default").join("Cache").join("f.bin").is_file());
+        // Unknown browser / kind / profile: refused.
+        let empty = HashSet::new();
+        let r = clear_privacy_in(&[mk("opera", "Default", &["cache"])], &roots, &empty);
+        assert_eq!(r.failed, 1);
+        let r = clear_privacy_in(&[mk("chrome", "../evil", &["cache"])], &roots, &empty);
+        assert_eq!(r.failed, 1);
+        let r = clear_privacy_in(&[mk("chrome", "Default", &["passwords"])], &roots, &empty);
+        assert_eq!(r.failed, 1);
+        // Happy path: cache emptied (dir kept), cookies/history files gone.
+        let r = clear_privacy_in(
+            &[mk("chrome", "Default", &["cache", "cookies", "history"])],
+            &roots,
+            &empty,
+        );
+        assert_eq!(r.failed, 0);
+        assert_eq!(r.trashed, 3);
+        let def = roots[0].2.join("Default");
+        assert!(def.join("Cache").is_dir());
+        assert!(!def.join("Cache").join("f.bin").exists());
+        assert!(!def.join("Cookies").exists());
+        assert!(!def.join("History").exists());
+        // Idempotent: missing targets still report ok.
+        let r = clear_privacy_in(
+            &[mk("chrome", "Default", &["cache", "cookies", "history"])],
+            &roots,
+            &empty,
+        );
+        assert_eq!(r.failed, 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn privacy_and_cloud_commands_smoke() {
+        assert!(clear_privacy(Vec::new()).is_err());
+        let _roots: Vec<CloudRoot> = scan_cloud_roots();
     }
 }

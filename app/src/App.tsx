@@ -210,7 +210,27 @@ interface SimilarReport {
   truncated: boolean;
 }
 
-type View = "care" | "disk" | "clutter" | "monitors" | "orphans" | "sweep" | "drivers" | "appx" | "component" | "leftovers" | "updater" | "perf" | "downloads" | "containers" | "similar" | "about";
+interface CloudRoot {
+  name: string;
+  path: string;
+}
+
+interface PrivacyProfile {
+  browser: string;
+  browserName: string;
+  profile: string;
+  running: boolean;
+  cacheBytes: number;
+  cookiesBytes: number;
+  historyBytes: number;
+}
+
+interface PrivacyReport {
+  profiles: PrivacyProfile[];
+  note: string;
+}
+
+type View = "care" | "disk" | "clutter" | "monitors" | "orphans" | "sweep" | "drivers" | "appx" | "component" | "leftovers" | "updater" | "perf" | "downloads" | "containers" | "similar" | "cloud" | "privacy" | "about";
 
 function fmtBytes(n: number): string {
   if (!Number.isFinite(n) || n < 0) return "—";
@@ -263,6 +283,8 @@ const THEMES: Record<View, string> = {
   downloads: "theme-downloads",
   containers: "theme-containers",
   similar: "theme-similar",
+  cloud: "theme-cloud",
+  privacy: "theme-privacy",
   about: "theme-about",
 };
 
@@ -372,11 +394,13 @@ export default function App() {
           <NavBtn id="downloads" view={view} setView={setView} label="Downloads" icon="⬇" />
           <NavBtn id="containers" view={view} setView={setView} label="Containers" icon="◈" />
           <NavBtn id="similar" view={view} setView={setView} label="Similar Images" icon="❏" />
+          <NavBtn id="cloud" view={view} setView={setView} label="Cloud Folders" icon="☁" />
+          <NavBtn id="privacy" view={view} setView={setView} label="Privacy" icon="☂" />
           <div className="cap">APP</div>
           <NavBtn id="about" view={view} setView={setView} label="About" icon="ⓘ" />
         </nav>
         <div className="sidefoot">
-          <span>v0.10.0 · containers</span>
+          <span>v0.11.0 · cloud + privacy</span>
           <button className="themebtn" onClick={toggleDark} title="Toggle dark mode">
             {dark ? "☀" : "◐"}
           </button>
@@ -398,6 +422,8 @@ export default function App() {
         {view === "downloads" && <DownloadsScreen />}
         {view === "containers" && <ContainersScreen />}
         {view === "similar" && <SimilarScreen />}
+        {view === "cloud" && <CloudScreen />}
+        {view === "privacy" && <PrivacyScreen />}
         {view === "about" && <About />}
       </main>
       </div>
@@ -3871,6 +3897,485 @@ function SimilarScreen() {
   );
 }
 
+function CloudScreen() {
+  const [roots, setRoots] = useState<CloudRoot[] | null>(null);
+  const [active, setActive] = useState("");
+  const [node, setNode] = useState<ScanNode | null>(null);
+  const [dups, setDups] = useState<DupReport | null>(null);
+  const [sel, setSel] = useState<Set<string>>(new Set());
+  const [confirming, setConfirming] = useState(false);
+  const [rep, setRep] = useState<TrashReport | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    invoke<CloudRoot[]>("scan_cloud_roots")
+      .then((r) => setRoots(r))
+      .catch((e) => setError(errText(e)));
+  }, []);
+
+  async function analyze(path: string) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    setDups(null);
+    setSel(new Set());
+    setRep(null);
+    setConfirming(false);
+    try {
+      setActive(path);
+      setNode(await invoke<ScanNode>("scan_dir", { path }));
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function findDups() {
+    if (busy || active === "") return;
+    setBusy(true);
+    setError("");
+    try {
+      setDups(await invoke<DupReport>("find_duplicates", { path: active }));
+      setSel(new Set());
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function toggle(path: string) {
+    const c = new Set(sel);
+    if (c.has(path)) c.delete(path);
+    else c.add(path);
+    setSel(c);
+  }
+
+  function selectRest(files: string[]) {
+    const c = new Set(sel);
+    for (const f of files.slice(1)) c.add(f);
+    setSel(c);
+  }
+
+  const selBytes = (dups?.groups ?? [])
+    .flatMap((g) => g.files.map((f) => ({ f, size: g.size })))
+    .filter((e) => sel.has(e.f))
+    .reduce((a, e) => a + e.size, 0);
+
+  async function doTrash() {
+    const paths = [...sel];
+    if (paths.length === 0 || busy || active === "") return;
+    setBusy(true);
+    try {
+      const r = await invoke<TrashReport>("trash_delete", { paths });
+      setRep(r);
+      setConfirming(false);
+      setSel(new Set());
+      setDups(await invoke<DupReport>("find_duplicates", { path: active }));
+    } catch (e) {
+      setError(errText(e));
+      setConfirming(false);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function closeModal() {
+    setConfirming(false);
+    setRep(null);
+    setSel(new Set());
+  }
+
+  return (
+    <div>
+      <div className="topbar">
+        <div>
+          <h1>Cloud Folders</h1>
+          <p>What's eating your synced storage, per cloud drive.</p>
+        </div>
+        <span className="vtag">v0.11</span>
+      </div>
+      <div className="card hero">
+        <p className="muted small">
+          Synced folders found on this machine. Analyze one to see its
+          largest files, then hunt duplicates — removals go to the recycle
+          bin and sync down like any delete.
+        </p>
+        {error !== "" && <div className="err">{error}</div>}
+      </div>
+      {roots !== null && roots.length === 0 && (
+        <div className="card note">No cloud sync folders found. 🎉</div>
+      )}
+      {roots !== null && roots.length > 0 && (
+        <div className="card">
+          <h2>Sync folders ({roots.length})</h2>
+          <table className="dtable">
+            <tbody>
+              {roots.map((r) => (
+                <tr key={r.path} className={active === r.path ? "picked" : ""}>
+                  <td>
+                    <span className="fname" title={r.path}>
+                      {r.name}
+                    </span>
+                    <div className="muted small" title={r.path}>
+                      {r.path}
+                    </div>
+                  </td>
+                  <td>
+                    <button
+                      className="btn"
+                      onClick={() => void analyze(r.path)}
+                      disabled={busy}
+                    >
+                      {busy && active === r.path ? "Analyzing…" : "Analyze"}
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {node && (
+        <div className="card">
+          <h2>Largest files in {active.split(/[/\\]/).pop()}</h2>
+          <div className="scanrow">
+            <span className="badge">
+              {fmtBytes(node.size)} · {fmtInt(node.files)} files
+            </span>
+            <button className="btn" onClick={() => void findDups()} disabled={busy}>
+              {busy ? "Working…" : "Find duplicates"}
+            </button>
+          </div>
+          <table className="dtable">
+            <thead>
+              <tr>
+                <th>File</th>
+                <th>Size</th>
+              </tr>
+            </thead>
+            <tbody>
+              {node.largest.slice(0, 10).map((f) => (
+                <tr key={f.path}>
+                  <td>
+                    <span className="fname" title={f.path}>
+                      {f.name}
+                    </span>
+                  </td>
+                  <td>
+                    <span className="fname">{fmtBytes(f.size)}</span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {dups && (
+        <div className="card">
+          <h2>Duplicate groups ({dups.groups.length})</h2>
+          {dups.groups.length === 0 ? (
+            <p className="muted">No duplicates found. 🎉</p>
+          ) : (
+            dups.groups.slice(0, 100).map((g, gi) => (
+              <div key={g.hash + gi} className="fixgroup">
+                <div className="scanrow">
+                  <strong>
+                    Group {gi + 1} ({g.files.length} × {fmtBytes(g.size)})
+                  </strong>
+                  <button className="btn" onClick={() => selectRest(g.files)}>
+                    Select all but first
+                  </button>
+                </div>
+                <table className="dtable">
+                  <tbody>
+                    {g.files.map((f) => (
+                      <tr key={f} className={sel.has(f) ? "picked" : ""}>
+                        <td className="checkcol">
+                          <input
+                            type="checkbox"
+                            className="check"
+                            checked={sel.has(f)}
+                            onChange={() => toggle(f)}
+                            aria-label={`Select ${f.split(/[/\\]/).pop()}`}
+                          />
+                        </td>
+                        <td>
+                          <span className="fname" title={f}>
+                            {f}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ))
+          )}
+          {!confirming && sel.size > 0 && (
+            <div className="btnrow">
+              <button
+                className="btn danger"
+                onClick={() => {
+                  setRep(null);
+                  setConfirming(true);
+                }}
+                disabled={busy}
+              >
+                Trash selected ({sel.size}, {fmtBytes(selBytes)})
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {confirming && (
+        <ConfirmModal
+          paths={[...sel]}
+          bytes={selBytes}
+          busy={busy}
+          report={rep}
+          action="trash"
+          onConfirm={() => void doTrash()}
+          onClose={closeModal}
+        />
+      )}
+    </div>
+  );
+}
+
+type PrivacyKind = "cache" | "cookies" | "history";
+
+function PrivacyScreen() {
+  const [report, setReport] = useState<PrivacyReport | null>(null);
+  const [sel, setSel] = useState<Set<string>>(new Set());
+  const [confirming, setConfirming] = useState(false);
+  const [rep, setRep] = useState<TrashReport | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  function keyOf(browser: string, profile: string, kind: PrivacyKind): string {
+    return `${browser}\n${profile}\n${kind}`;
+  }
+
+  async function runScan() {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    setRep(null);
+    setConfirming(false);
+    try {
+      setReport(await invoke<PrivacyReport>("scan_privacy"));
+      setSel(new Set());
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function toggle(browser: string, profile: string, kind: PrivacyKind) {
+    const k = keyOf(browser, profile, kind);
+    const c = new Set(sel);
+    if (c.has(k)) c.delete(k);
+    else c.add(k);
+    setSel(c);
+  }
+
+  const profiles = report?.profiles ?? [];
+  const byKey = new Map(
+    profiles.flatMap((p) =>
+      (["cache", "cookies", "history"] as PrivacyKind[]).map(
+        (k) =>
+          [
+            keyOf(p.browser, p.profile, k),
+            {
+              label: `${p.browserName} ${p.profile} ${k}`,
+              bytes:
+                k === "cache" ? p.cacheBytes : k === "cookies" ? p.cookiesBytes : p.historyBytes,
+            },
+          ] as const
+      )
+    )
+  );
+  const selBytes = [...sel].reduce((a, k) => a + (byKey.get(k)?.bytes ?? 0), 0);
+
+  async function doClear() {
+    if (sel.size === 0 || busy) return;
+    const grouped = new Map<string, PrivacyKind[]>();
+    for (const k of sel) {
+      const [browser, profile, kind] = k.split("\n");
+      const gk = `${browser}\n${profile}`;
+      const arr = grouped.get(gk) ?? [];
+      arr.push(kind as PrivacyKind);
+      grouped.set(gk, arr);
+    }
+    const items = [...grouped.entries()].map(([gk, kinds]) => {
+      const [browser, profile] = gk.split("\n");
+      return { browser, profile, kinds };
+    });
+    setBusy(true);
+    try {
+      const r = await invoke<TrashReport>("clear_privacy", { items });
+      setRep(r);
+      setConfirming(false);
+      setSel(new Set());
+      setReport(await invoke<PrivacyReport>("scan_privacy"));
+    } catch (e) {
+      setError(errText(e));
+      setConfirming(false);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function kindCell(p: PrivacyProfile, kind: PrivacyKind, bytes: number, label: string) {
+    const k = keyOf(p.browser, p.profile, kind);
+    const disabled = p.running || bytes === 0;
+    return (
+      <td>
+        <input
+          type="checkbox"
+          className="check"
+          checked={sel.has(k)}
+          onChange={() => toggle(p.browser, p.profile, kind)}
+          disabled={disabled}
+          aria-label={`${label} for ${p.browserName} ${p.profile}`}
+        />{" "}
+        <span className="muted small">{fmtBytes(bytes)}</span>
+      </td>
+    );
+  }
+
+  return (
+    <div>
+      <div className="topbar">
+        <div>
+          <h1>Privacy</h1>
+          <p>Browser caches, cookies, and history — closed browsers only.</p>
+        </div>
+        <span className="vtag">v0.11</span>
+      </div>
+      <div className="card hero">
+        <div className="scanrow">
+          <button className="btn primary" onClick={() => void runScan()} disabled={busy}>
+            {busy && !confirming ? "Scanning…" : "Scan browsers"}
+          </button>
+        </div>
+        <p className="muted small">
+          Clearing cookies signs you out of sites, so pick only what you
+          mean. Running browsers are locked — close them first.
+        </p>
+        {error !== "" && <div className="err">{error}</div>}
+      </div>
+      {report && (
+        <div className="card">
+          <h2>Profiles ({report.profiles.length})</h2>
+          <p className="muted small">{report.note}</p>
+          {report.profiles.length === 0 ? (
+            <p className="muted">No browser profiles found.</p>
+          ) : (
+            <table className="dtable">
+              <thead>
+                <tr>
+                  <th>Profile</th>
+                  <th>Cache</th>
+                  <th>Cookies</th>
+                  <th>History</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {report.profiles.slice(0, 100).map((p) => (
+                  <tr key={`${p.browser}:${p.profile}`}>
+                    <td>
+                      <span className="fname">
+                        {p.browserName} · {p.profile}
+                      </span>
+                    </td>
+                    {kindCell(p, "cache", p.cacheBytes, "Cache")}
+                    {kindCell(p, "cookies", p.cookiesBytes, "Cookies")}
+                    {kindCell(p, "history", p.historyBytes, "History")}
+                    <td>
+                      {p.running ? (
+                        <span className="badge warn">running</span>
+                      ) : (
+                        <span className="badge">closed</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          {!confirming && sel.size > 0 && (
+            <div className="btnrow">
+              <button
+                className="btn danger"
+                onClick={() => {
+                  setRep(null);
+                  setConfirming(true);
+                }}
+                disabled={busy}
+              >
+                Clear selected ({sel.size}, {fmtBytes(selBytes)})
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {confirming && (
+        <div className="card">
+          <h2>Clear {sel.size} {sel.size === 1 ? "item" : "items"}?</h2>
+          <p className="muted">
+            This permanently deletes browser data ({fmtBytes(selBytes)}).
+            Cookies will sign you out of sites.
+          </p>
+          <div className="modallist">
+            {[...sel].map((k) => (
+              <div key={k} className="modpath">
+                {byKey.get(k)?.label ?? k} ({fmtBytes(byKey.get(k)?.bytes ?? 0)})
+              </div>
+            ))}
+          </div>
+          <div className="modalbtns">
+            <button className="btn" onClick={() => setConfirming(false)} disabled={busy}>
+              Cancel
+            </button>
+            <button className="btn danger" onClick={() => void doClear()} disabled={busy}>
+              {busy ? "Clearing…" : `Clear ${sel.size}`}
+            </button>
+          </div>
+        </div>
+      )}
+      {rep !== null && (
+        <div className="card">
+          <h2>{rep.failed === 0 ? "Done" : "Finished with errors"}</h2>
+          <div className="modallist">
+            {rep.results.map((r) => (
+              <div
+                key={r.path}
+                className={r.ok ? "modok" : "moderr"}
+                title={r.ok ? r.path : `${r.path} — ${r.error}`}
+              >
+                {r.ok ? "✓ " : "✗ "}
+                {r.path}
+                {r.ok ? "" : ` — ${r.error}`}
+              </div>
+            ))}
+          </div>
+          <div className="btnrow">
+            <button className="btn" onClick={() => setRep(null)}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function About() {
   return (
     <div>
@@ -3883,11 +4388,11 @@ function About() {
       <div className="card about">
         <img src="/icon.png" alt="OS Cleaner" className="aboutlogo" />
         <h2>OS Cleaner</h2>
-        <p className="muted">by Don Pely · v0.10.0 · MIT License</p>
+        <p className="muted">by Don Pely · v0.11.0 · MIT License</p>
         <p>
-          A cross-platform system cleaner and disk analyzer. v0.10 removes
-          unused container images (in-use ones are refused) and groups
-          near-duplicate photos for trash-first cleanup.
+          A cross-platform system cleaner and disk analyzer. v0.11 analyzes
+          cloud sync folders and clears browser caches, cookies, and
+          history — closed browsers only.
         </p>
         <button
           className="btn"

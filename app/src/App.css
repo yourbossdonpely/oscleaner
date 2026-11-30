@@ -1158,6 +1158,23 @@ tr.picked td {
   --bg2: #e7e5e4;
 }
 
+/* ---------- v0.11: cloud + privacy themes ---------- */
+.theme-cloud {
+  --accent: #c2410c;
+  --accent2: #ea580c;
+  --accent-rgb: 194, 65, 12;
+  --bg1: #fff7ed;
+  --bg2: #ffedd5;
+}
+
+.theme-privacy {
+  --accent: #6d28d9;
+  --accent2: #a855f7;
+  --accent-rgb: 109, 40, 217;
+  --bg1: #f5f3ff;
+  --bg2: #ede9fe;
+}
+
 /* ---------- v0.6: monitors theme ---------- */
 .theme-monitors {
   --accent: #16a34a;
