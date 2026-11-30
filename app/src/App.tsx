@@ -308,12 +308,20 @@ const THEMES: Record<View, string> = {
   about: "theme-about",
 };
 
-function Titlebar() {
+function Titlebar(props: { dark: boolean; onToggleDark: () => void }) {
   const win = getCurrentWindow();
   return (
     <div className="titlebar" data-tauri-drag-region>
       <img src="/icon.png" alt="" draggable={false} />
       <span>OS Cleaner</span>
+      <button
+        className="themebtn-title"
+        onClick={props.onToggleDark}
+        title="Toggle dark mode"
+        aria-label="Toggle dark mode"
+      >
+        {props.dark ? "☀" : "◐"}
+      </button>
       <div className="winbtns">
         <button onClick={() => win.minimize().catch(() => {})} aria-label="Minimize">
           —
@@ -385,7 +393,7 @@ export default function App() {
   }, []);
   return (
     <div className={`app ${THEMES[view]}${dark ? " dark" : ""}`}>
-      <Titlebar />
+      <Titlebar dark={dark} onToggleDark={toggleDark} />
       <div className="body">
       <aside className="side">
         <div className="brand">
@@ -421,10 +429,7 @@ export default function App() {
           <NavBtn id="about" view={view} setView={setView} label="About" icon="ⓘ" />
         </nav>
         <div className="sidefoot">
-          <span>v0.12.0 · mail</span>
-          <button className="themebtn" onClick={toggleDark} title="Toggle dark mode">
-            {dark ? "☀" : "◐"}
-          </button>
+          <span>v0.13.0 · new look</span>
         </div>
       </aside>
       <main className="main">
@@ -564,7 +569,6 @@ function MonitorsScreen() {
           <h1>Monitors</h1>
           <p>Live CPU, memory, and disk — refreshed every 2 seconds.</p>
         </div>
-        <span className="vtag">v0.7</span>
       </div>
       {error !== "" && <div className="err">{error}</div>}
       <div className="cols">
@@ -815,7 +819,6 @@ function SmartCare() {
           <h1>Smart Care</h1>
           <p>One scan for everything — junk, clutter, and space hogs.</p>
         </div>
-        <span className="vtag">v0.7</span>
       </div>
       <div className="card hero">
         <div className="scanrow">
@@ -963,7 +966,6 @@ function DiskInsight() {
           <h1>Disk Insight</h1>
           <p>Browse folders by real size — table or treemap.</p>
         </div>
-        <span className="vtag">v0.7</span>
       </div>
       <div className="card hero">
         <div className="scanrow">
@@ -1538,7 +1540,6 @@ function MyClutter() {
           <h1>My Clutter</h1>
           <p>Large files, old files, and true duplicates by content hash.</p>
         </div>
-        <span className="vtag">v0.7</span>
       </div>
       <div className="card hero">
         <div className="scanrow">
@@ -1786,7 +1787,6 @@ function OrphansScreen() {
           <h1>Installer Orphans</h1>
           <p>Cached installers nothing references — move to backup first.</p>
         </div>
-        <span className="vtag">v0.7</span>
       </div>
       {unsupported ? (
         <div className="card note">
@@ -2052,7 +2052,6 @@ function SweepScreen() {
           <h1>Remnant Sweep</h1>
           <p>Empty folders and stale temp files — preview, then trash.</p>
         </div>
-        <span className="vtag">v0.7</span>
       </div>
       <div className="card hero">
         <div className="scanrow">
@@ -2218,7 +2217,6 @@ function DriversScreen() {
           <h1>Stale Drivers</h1>
           <p>Third-party driver packages by size — oldest per device flagged.</p>
         </div>
-        <span className="vtag">v0.7</span>
       </div>
       {unsupported ? (
         <div className="card note">
@@ -2417,7 +2415,6 @@ function AppxScreen() {
           <h1>AppX Cleanup</h1>
           <p>Store apps by size — system packages can never be selected.</p>
         </div>
-        <span className="vtag">v0.7</span>
       </div>
       {unsupported ? (
         <div className="card note">
@@ -2572,7 +2569,6 @@ function ComponentScreen() {
           <h1>Component Store</h1>
           <p>Windows&apos; own cleanup, run safely — no ResetBase, no Analyze.</p>
         </div>
-        <span className="vtag">v0.7</span>
       </div>
       {unsupported ? (
         <div className="card note">
@@ -2745,7 +2741,6 @@ function LeftoversScreen() {
           <h1>App Leftovers</h1>
           <p>Broken uninstall entries and orphaned app folders.</p>
         </div>
-        <span className="vtag">v0.7</span>
       </div>
       {unsupported ? (
         <div className="card note">
@@ -2906,7 +2901,6 @@ function UpdaterScreen() {
           <h1>App Updater</h1>
           <p>Updates installed apps through the system package manager.</p>
         </div>
-        <span className="vtag">v0.8</span>
       </div>
       <div className="card hero">
         <div className="scanrow">
@@ -3135,7 +3129,6 @@ function PerfScreen() {
           <h1>Performance</h1>
           <p>Startup programs and quick maintenance tasks.</p>
         </div>
-        <span className="vtag">v0.9</span>
       </div>
       <div className="card hero">
         <div className="scanrow">
@@ -3410,7 +3403,6 @@ function DownloadsScreen() {
           <h1>Downloads</h1>
           <p>Stale installers and forgotten files in your Downloads folder.</p>
         </div>
-        <span className="vtag">v0.9</span>
       </div>
       <div className="card hero">
         <div className="scanrow">
@@ -3592,7 +3584,6 @@ function ContainersScreen() {
           <h1>Containers</h1>
           <p>Unused container images and orphaned build layers.</p>
         </div>
-        <span className="vtag">v0.10</span>
       </div>
       <div className="card hero">
         <div className="scanrow">
@@ -3816,7 +3807,6 @@ function SimilarScreen() {
           <h1>Similar Images</h1>
           <p>Near-duplicate photos grouped by perceptual hash.</p>
         </div>
-        <span className="vtag">v0.10</span>
       </div>
       <div className="card hero">
         <div className="scanrow">
@@ -4017,7 +4007,6 @@ function CloudScreen() {
           <h1>Cloud Folders</h1>
           <p>What's eating your synced storage, per cloud drive.</p>
         </div>
-        <span className="vtag">v0.11</span>
       </div>
       <div className="card hero">
         <p className="muted small">
@@ -4277,7 +4266,6 @@ function PrivacyScreen() {
           <h1>Privacy</h1>
           <p>Browser caches, cookies, and history — closed browsers only.</p>
         </div>
-        <span className="vtag">v0.11</span>
       </div>
       <div className="card hero">
         <div className="scanrow">
@@ -4425,7 +4413,6 @@ function MailScreen() {
           <h1>Mail Attachments</h1>
           <p>Large attachments hiding in local mailboxes.</p>
         </div>
-        <span className="vtag">v0.12</span>
       </div>
       <div className="card hero">
         <div className="scanrow">
@@ -4520,10 +4507,11 @@ function About() {
       <div className="card about">
         <img src="/icon.png" alt="OS Cleaner" className="aboutlogo" />
         <h2>OS Cleaner</h2>
-        <p className="muted">by Don Pely · v0.12.0 · MIT License</p>
+        <p className="muted">by Don Pely · v0.13.0 · MIT License</p>
         <p>
-          A cross-platform system cleaner and disk analyzer. v0.12 reports
-          large mail attachments without ever touching your mailboxes.
+          A cross-platform system cleaner and disk analyzer. v0.13 polishes
+          the whole interface: clearer type, calmer spacing, modern
+          buttons, and the theme switch in the titlebar.
         </p>
         <button
           className="btn"
