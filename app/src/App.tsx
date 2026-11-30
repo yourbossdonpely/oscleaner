@@ -429,7 +429,7 @@ export default function App() {
           <NavBtn id="about" view={view} setView={setView} label="About" icon="ⓘ" />
         </nav>
         <div className="sidefoot">
-          <span>v0.13.0 · new look</span>
+          <span>v0.13.1 · smooth scroll</span>
         </div>
       </aside>
       <main className="main">
@@ -4507,11 +4507,11 @@ function About() {
       <div className="card about">
         <img src="/icon.png" alt="OS Cleaner" className="aboutlogo" />
         <h2>OS Cleaner</h2>
-        <p className="muted">by Don Pely · v0.13.0 · MIT License</p>
+        <p className="muted">by Don Pely · v0.13.1 · MIT License</p>
         <p>
-          A cross-platform system cleaner and disk analyzer. v0.13 polishes
-          the whole interface: clearer type, calmer spacing, modern
-          buttons, and the theme switch in the titlebar.
+          A cross-platform system cleaner and disk analyzer. v0.13 polished
+          the whole interface, and v0.13.1 refines scrolling with thin
+          themed scrollbars.
         </p>
         <button
           className="btn"

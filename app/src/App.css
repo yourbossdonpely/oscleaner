@@ -1146,15 +1146,6 @@ tr.picked td {
   --bg2: #dcfce7;
 }
 
-/* ---------- v0.7: leftovers theme ---------- */
-.theme-leftovers {
-  --accent: #92400e;
-  --accent2: #b45309;
-  --accent-rgb: 146, 64, 14;
-  --bg1: #fefce8;
-  --bg2: #fef3c7;
-}
-
 /* ---------- v0.6: monitors + fix ---------- */
 .bigpct {
   font-size: 34px;
@@ -1582,4 +1573,66 @@ input:focus-visible {
 
 .soon {
   font-size: 11px;
+}
+
+/* ================= v0.13.1: beautiful scrolling =================
+   Thin overlay scrollbars everywhere (the sidebar included),
+   smooth motion, stable gutters so content never jumps. */
+
+.side,
+.main,
+.modal,
+.modallist,
+.logout {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(var(--accent-rgb), 0.35) transparent;
+  scroll-behavior: smooth;
+}
+
+.side,
+.main {
+  scrollbar-gutter: stable;
+}
+
+.side::-webkit-scrollbar,
+.main::-webkit-scrollbar,
+.modal::-webkit-scrollbar,
+.modallist::-webkit-scrollbar,
+.logout::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.side::-webkit-scrollbar-track,
+.main::-webkit-scrollbar-track,
+.modal::-webkit-scrollbar-track,
+.modallist::-webkit-scrollbar-track,
+.logout::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.side::-webkit-scrollbar-thumb,
+.main::-webkit-scrollbar-thumb,
+.modal::-webkit-scrollbar-thumb,
+.modallist::-webkit-scrollbar-thumb,
+.logout::-webkit-scrollbar-thumb {
+  background: rgba(var(--accent-rgb), 0.3);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+.side::-webkit-scrollbar-thumb:hover,
+.main::-webkit-scrollbar-thumb:hover,
+.modal::-webkit-scrollbar-thumb:hover,
+.modallist::-webkit-scrollbar-thumb:hover,
+.logout::-webkit-scrollbar-thumb:hover {
+  background: rgba(var(--accent-rgb), 0.55);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+.side::-webkit-scrollbar-corner,
+.main::-webkit-scrollbar-corner {
+  background: transparent;
 }
