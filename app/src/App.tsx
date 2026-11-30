@@ -230,7 +230,26 @@ interface PrivacyReport {
   note: string;
 }
 
-type View = "care" | "disk" | "clutter" | "monitors" | "orphans" | "sweep" | "drivers" | "appx" | "component" | "leftovers" | "updater" | "perf" | "downloads" | "containers" | "similar" | "cloud" | "privacy" | "about";
+interface MailAttachment {
+  mailbox: string;
+  folder: string;
+  from: string;
+  subject: string;
+  date: string;
+  filename: string;
+  size: number;
+}
+
+interface MailReport {
+  attachments: MailAttachment[];
+  scannedMessages: number;
+  errors: number;
+  mailboxes: string[];
+  truncated: boolean;
+  note: string;
+}
+
+type View = "care" | "disk" | "clutter" | "monitors" | "orphans" | "sweep" | "drivers" | "appx" | "component" | "leftovers" | "updater" | "perf" | "downloads" | "containers" | "similar" | "cloud" | "privacy" | "mail" | "about";
 
 function fmtBytes(n: number): string {
   if (!Number.isFinite(n) || n < 0) return "—";
@@ -285,6 +304,7 @@ const THEMES: Record<View, string> = {
   similar: "theme-similar",
   cloud: "theme-cloud",
   privacy: "theme-privacy",
+  mail: "theme-mail",
   about: "theme-about",
 };
 
@@ -396,11 +416,12 @@ export default function App() {
           <NavBtn id="similar" view={view} setView={setView} label="Similar Images" icon="❏" />
           <NavBtn id="cloud" view={view} setView={setView} label="Cloud Folders" icon="☁" />
           <NavBtn id="privacy" view={view} setView={setView} label="Privacy" icon="☂" />
+          <NavBtn id="mail" view={view} setView={setView} label="Mail Attachments" icon="✉" />
           <div className="cap">APP</div>
           <NavBtn id="about" view={view} setView={setView} label="About" icon="ⓘ" />
         </nav>
         <div className="sidefoot">
-          <span>v0.11.0 · cloud + privacy</span>
+          <span>v0.12.0 · mail</span>
           <button className="themebtn" onClick={toggleDark} title="Toggle dark mode">
             {dark ? "☀" : "◐"}
           </button>
@@ -424,6 +445,7 @@ export default function App() {
         {view === "similar" && <SimilarScreen />}
         {view === "cloud" && <CloudScreen />}
         {view === "privacy" && <PrivacyScreen />}
+        {view === "mail" && <MailScreen />}
         {view === "about" && <About />}
       </main>
       </div>
@@ -4376,6 +4398,116 @@ function PrivacyScreen() {
   );
 }
 
+function MailScreen() {
+  const [report, setReport] = useState<MailReport | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function runScan() {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      setReport(await invoke<MailReport>("scan_mail"));
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const total = (report?.attachments ?? []).reduce((a, x) => a + x.size, 0);
+
+  return (
+    <div>
+      <div className="topbar">
+        <div>
+          <h1>Mail Attachments</h1>
+          <p>Large attachments hiding in local mailboxes.</p>
+        </div>
+        <span className="vtag">v0.12</span>
+      </div>
+      <div className="card hero">
+        <div className="scanrow">
+          <button className="btn primary" onClick={() => void runScan()} disabled={busy}>
+            {busy ? "Scanning…" : "Scan mailboxes"}
+          </button>
+          {report && (
+            <>
+              <span className="badge">
+                {fmtInt(report.attachments.length)} over 1 MB · {fmtBytes(total)}
+              </span>
+              <span className="badge">{fmtInt(report.scannedMessages)} messages</span>
+            </>
+          )}
+        </div>
+        <p className="muted small">
+          Read-only: mailboxes are never modified. Delete from your mail app.
+        </p>
+        {error !== "" && <div className="err">{error}</div>}
+      </div>
+      {report && (
+        <div className="card">
+          <h2>Large attachments ({report.attachments.length})</h2>
+          <p className="muted small">
+            {report.mailboxes.length === 0
+              ? "No Thunderbird or Apple Mail stores found."
+              : `Stores: ${report.mailboxes.join(", ")}.`}{" "}
+            {report.note}
+          </p>
+          {report.truncated && (
+            <p className="muted small">Capped at 500 — biggest first.</p>
+          )}
+          {report.attachments.length === 0 ? (
+            <p className="muted">No large attachments found. 🎉</p>
+          ) : (
+            <table className="dtable">
+              <thead>
+                <tr>
+                  <th>Size</th>
+                  <th>File</th>
+                  <th>Subject</th>
+                  <th>From</th>
+                  <th>Mailbox</th>
+                </tr>
+              </thead>
+              <tbody>
+                {report.attachments.slice(0, 200).map((a, i) => (
+                  <tr key={`${a.filename}__${i}`}>
+                    <td>
+                      <span className="fname">{fmtBytes(a.size)}</span>
+                    </td>
+                    <td>
+                      <span className="fname" title={a.filename}>
+                        {a.filename}
+                      </span>
+                    </td>
+                    <td>
+                      <span className="muted small" title={a.subject}>
+                        {a.subject}
+                      </span>
+                    </td>
+                    <td>
+                      <span className="muted small" title={a.from}>
+                        {a.from}
+                      </span>
+                    </td>
+                    <td>
+                      <span className="muted small" title={a.folder}>
+                        {a.mailbox}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function About() {
   return (
     <div>
@@ -4388,11 +4520,10 @@ function About() {
       <div className="card about">
         <img src="/icon.png" alt="OS Cleaner" className="aboutlogo" />
         <h2>OS Cleaner</h2>
-        <p className="muted">by Don Pely · v0.11.0 · MIT License</p>
+        <p className="muted">by Don Pely · v0.12.0 · MIT License</p>
         <p>
-          A cross-platform system cleaner and disk analyzer. v0.11 analyzes
-          cloud sync folders and clears browser caches, cookies, and
-          history — closed browsers only.
+          A cross-platform system cleaner and disk analyzer. v0.12 reports
+          large mail attachments without ever touching your mailboxes.
         </p>
         <button
           className="btn"

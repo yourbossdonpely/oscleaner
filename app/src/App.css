@@ -1175,6 +1175,15 @@ tr.picked td {
   --bg2: #ede9fe;
 }
 
+/* ---------- v0.12: mail theme ---------- */
+.theme-mail {
+  --accent: #be185d;
+  --accent2: #ec4899;
+  --accent-rgb: 190, 24, 93;
+  --bg1: #fdf2f8;
+  --bg2: #fbcfe8;
+}
+
 /* ---------- v0.6: monitors theme ---------- */
 .theme-monitors {
   --accent: #16a34a;

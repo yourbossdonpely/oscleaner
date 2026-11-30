@@ -1915,6 +1915,441 @@ fn remove_leftover_keys(keys: Vec<String>) -> Result<TrashReport, String> {
     }
 }
 
+// ---- Mail attachments (v0.12): large-attachment report, mailbox untouched ----
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct MailAttachment {
+    mailbox: String,
+    folder: String,
+    from: String,
+    subject: String,
+    date: String,
+    filename: String,
+    size: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailReport {
+    attachments: Vec<MailAttachment>,
+    scanned_messages: u64,
+    errors: u64,
+    mailboxes: Vec<String>,
+    truncated: bool,
+    note: String,
+}
+
+const MIN_ATTACHMENT_BYTES: u64 = 1024 * 1024;
+const MAIL_CAP: usize = 500;
+const MAX_MESSAGE_BYTES: usize = 150 * 1024 * 1024;
+const MAX_EMLX_FILES: usize = 20000;
+
+fn thunderbird_profile_base() -> PathBuf {
+    #[cfg(windows)]
+    {
+        std::env::var("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join("Thunderbird")
+            .join("Profiles")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        home_dir().join("Library").join("Thunderbird").join("Profiles")
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        home_dir().join(".thunderbird")
+    }
+}
+
+/// (mailbox label, folder label, mbox path).
+fn find_thunderbird_mbox() -> Vec<(String, String, PathBuf)> {
+    let mut out = Vec::new();
+    let base = thunderbird_profile_base();
+    let profiles = match std::fs::read_dir(&base) {
+        Ok(r) => r,
+        Err(_) => return out,
+    };
+    for prof in profiles.flatten() {
+        let pdir = prof.path();
+        if !pdir.is_dir() {
+            continue;
+        }
+        for store in ["Mail", "ImapMail"] {
+            let sdir = pdir.join(store);
+            let accounts = match std::fs::read_dir(&sdir) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            for acc in accounts.flatten() {
+                let adir = acc.path();
+                if !adir.is_dir() {
+                    continue;
+                }
+                let aname = acc.file_name().to_string_lossy().into_owned();
+                let files = match std::fs::read_dir(&adir) {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+                for f in files.flatten() {
+                    let path = f.path();
+                    // mbox files have no extension; indexes/filters do (.msf/.dat).
+                    if !path.is_file() || path.extension().is_some() {
+                        continue;
+                    }
+                    let folder =
+                        format!("{aname}/{}", f.file_name().to_string_lossy().into_owned());
+                    out.push(("Thunderbird".to_string(), folder, path));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn apple_mail_root() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let m = home_dir().join("Library").join("Mail");
+        if m.is_dir() {
+            return Some(m);
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+fn mail_header(headers: &[(String, String)], name: &str) -> String {
+    headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default()
+}
+
+/// Split raw headers into unfolded (name, value) pairs.
+fn parse_headers(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some(last) = out.last_mut() {
+                last.1.push(' ');
+                last.1.push_str(line.trim());
+            }
+            continue;
+        }
+        if let Some((n, v)) = line.split_once(':') {
+            out.push((n.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    out
+}
+
+fn split_head_body(part: &str) -> (Vec<(String, String)>, &str) {
+    let mut head = String::new();
+    let mut body = "";
+    let mut pos = 0usize;
+    for chunk in part.split_inclusive('\n') {
+        if chunk.trim().is_empty() {
+            pos += chunk.len();
+            body = part.get(pos..).unwrap_or("");
+            break;
+        }
+        head.push_str(chunk);
+        pos += chunk.len();
+    }
+    (parse_headers(&head), body)
+}
+
+/// `boundary="..."` (or bare) from a Content-Type value.
+fn boundary_of(ctype: &str) -> Option<String> {
+    let low = ctype.to_lowercase();
+    let at = low.find("boundary=")?;
+    let mut v = ctype[at + "boundary=".len()..].trim();
+    if let Some(end) = v.find(';') {
+        v = v[..end].trim();
+    }
+    v = v.trim_matches('"').trim();
+    if v.is_empty() {
+        None
+    } else {
+        Some(v.to_string())
+    }
+}
+
+/// Split a multipart body on its boundary; skips preface/epilogue.
+fn split_boundary(body: &str, boundary: &str) -> Vec<String> {
+    let delim = format!("--{boundary}");
+    let close = format!("--{boundary}--");
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_part = false;
+    for line in body.split_inclusive('\n') {
+        let t = line.trim_end_matches(['\r', '\n']);
+        if t == close {
+            if in_part && !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+            break;
+        } else if t == delim {
+            if in_part && !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+            cur.clear();
+            in_part = true;
+        } else if in_part {
+            cur.push_str(line);
+        }
+    }
+    parts
+}
+
+/// `filename="..."` / `filename=x` (or `name=`) parameter, quotes stripped.
+fn mime_param(value: &str, key: &str) -> Option<String> {
+    let low = value.to_lowercase();
+    let needle = format!("{key}=");
+    let at = low.find(&needle)?;
+    let mut v = value[at + needle.len()..].trim();
+    if v.starts_with('"') {
+        v = v.get(1..).unwrap_or("");
+        if let Some(end) = v.find('"') {
+            v = &v[..end];
+        }
+    } else {
+        let end = v.find([';', ' ', '\t', '\r', '\n']).unwrap_or(v.len());
+        v = v[..end].trim();
+    }
+    // RFC 2231: charset''percent-encoded — keep the tail raw.
+    if let Some(stripped) = v.split("''").last() {
+        v = stripped;
+    }
+    if v.is_empty() {
+        None
+    } else {
+        Some(v.to_string())
+    }
+}
+
+fn clean_filename(raw: &str) -> String {
+    let mut n = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_string();
+    if n.is_empty() {
+        n = "(unnamed)".to_string();
+    }
+    if n.chars().count() > 120 {
+        n = n.chars().take(120).collect();
+    }
+    n
+}
+
+fn decoded_len(body: &str, encoding: &str) -> u64 {
+    if encoding.contains("base64") {
+        let n: u64 = body.chars().filter(|c| !c.is_whitespace()).count() as u64;
+        let pad = body
+            .chars()
+            .rev()
+            .take_while(|c| *c == '=')
+            .count() as u64;
+        n.saturating_sub(pad) * 3 / 4
+    } else {
+        body.len() as u64
+    }
+}
+
+fn walk_parts(
+    headers: &[(String, String)],
+    body: &str,
+    depth: u8,
+    out: &mut Vec<(String, u64)>,
+) {
+    let ctype = mail_header(headers, "content-type");
+    if ctype.to_lowercase().starts_with("multipart/") && depth < 6 {
+        if let Some(b) = boundary_of(&ctype) {
+            for part in split_boundary(body, &b) {
+                let (h, b) = split_head_body(&part);
+                walk_parts(&h, b, depth + 1, out);
+            }
+            return;
+        }
+    }
+    let disp = mail_header(headers, "content-disposition");
+    let filename = mime_param(&disp, "filename")
+        .or_else(|| mime_param(&disp, "filename*"))
+        .or_else(|| mime_param(&ctype, "name"));
+    if let Some(fname) = filename {
+        let enc = mail_header(headers, "content-transfer-encoding").to_lowercase();
+        let size = decoded_len(body, &enc);
+        if size >= MIN_ATTACHMENT_BYTES {
+            out.push((clean_filename(&fname), size));
+        }
+    }
+}
+
+fn trunc(s: &str, max: usize) -> String {
+    let t = s.trim();
+    if t.chars().count() <= max {
+        t.to_string()
+    } else {
+        t.chars().take(max).collect()
+    }
+}
+
+fn scan_one_message(
+    raw: &[u8],
+    mailbox: &str,
+    folder: &str,
+    rep: &mut MailReport,
+) {
+    let text = String::from_utf8_lossy(raw);
+    let (headers, body) = split_head_body(&text);
+    rep.scanned_messages += 1;
+    let mut found = Vec::new();
+    walk_parts(&headers, body, 0, &mut found);
+    if found.is_empty() {
+        return;
+    }
+    let from = trunc(&mail_header(&headers, "from"), 200);
+    let subject = trunc(&mail_header(&headers, "subject"), 200);
+    let date = trunc(&mail_header(&headers, "date"), 100);
+    for (filename, size) in found {
+        if rep.attachments.len() >= MAIL_CAP {
+            rep.truncated = true;
+            return;
+        }
+        rep.attachments.push(MailAttachment {
+            mailbox: mailbox.to_string(),
+            folder: folder.to_string(),
+            from: from.clone(),
+            subject: subject.clone(),
+            date: date.clone(),
+            filename,
+            size,
+        });
+    }
+}
+
+/// Stream an mbox file message-by-message (never loads it whole).
+fn scan_mbox_file(path: &Path, mailbox: &str, folder: &str, rep: &mut MailReport) {
+    use std::io::BufRead;
+    let f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => {
+            rep.errors += 1;
+            return;
+        }
+    };
+    let mut r = std::io::BufReader::new(f);
+    let mut line = Vec::new();
+    let mut msg: Vec<u8> = Vec::new();
+    let mut in_msg = false;
+    loop {
+        line.clear();
+        match r.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => {
+                rep.errors += 1;
+                return;
+            }
+        }
+        if line.starts_with(b"From ") {
+            if in_msg {
+                scan_one_message(&msg, mailbox, folder, rep);
+                msg.clear();
+            }
+            in_msg = true;
+            continue;
+        }
+        if in_msg && msg.len() < MAX_MESSAGE_BYTES {
+            msg.extend_from_slice(&line);
+        }
+    }
+    if in_msg {
+        scan_one_message(&msg, mailbox, folder, rep);
+    }
+}
+
+/// One .emlx file: first line is a byte count, the rest is the message.
+fn scan_emlx_file(path: &Path, mailbox: &str, folder: &str, rep: &mut MailReport) {
+    let raw = match std::fs::read(path) {
+        Ok(r) => r,
+        Err(_) => {
+            rep.errors += 1;
+            return;
+        }
+    };
+    let start = raw.iter().position(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+    if start >= raw.len() {
+        return;
+    }
+    scan_one_message(&raw[start..], mailbox, folder, rep);
+}
+
+fn scan_mail_report() -> MailReport {
+    let mut rep = MailReport {
+        attachments: Vec::new(),
+        scanned_messages: 0,
+        errors: 0,
+        mailboxes: Vec::new(),
+        truncated: false,
+        note: "Mailboxes are never modified — delete from your mail app. Outlook PST/OST stores can't be read."
+            .to_string(),
+    };
+    let mut seen = HashSet::new();
+    for (mailbox, folder, path) in find_thunderbird_mbox() {
+        seen.insert(mailbox.clone());
+        scan_mbox_file(&path, &mailbox, &folder, &mut rep);
+    }
+    if let Some(root) = apple_mail_root() {
+        let mut n = 0usize;
+        for entry in WalkDir::new(&root)
+            .min_depth(1)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            if n >= MAX_EMLX_FILES {
+                rep.truncated = true;
+                break;
+            }
+            let p = entry.path();
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("emlx")).unwrap_or(false) {
+                n += 1;
+                seen.insert("Apple Mail".to_string());
+                let folder = p
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .and_then(|d| d.to_str())
+                    .unwrap_or("Mail")
+                    .to_string();
+                scan_emlx_file(&p, "Apple Mail", &folder, &mut rep);
+            }
+        }
+    }
+    let mut boxes: Vec<String> = seen.into_iter().collect();
+    boxes.sort();
+    rep.mailboxes = boxes;
+    rep.attachments.sort_by(|a, b| b.size.cmp(&a.size));
+    rep
+}
+
+#[tauri::command]
+fn scan_mail() -> Result<MailReport, String> {
+    Ok(scan_mail_report())
+}
+
 // ---- Cloud folders (v0.11): sync-root detection ----
 
 #[derive(Serialize, Clone)]
@@ -3899,7 +4334,8 @@ pub fn run() {
             default_pictures_dir,
             scan_cloud_roots,
             scan_privacy,
-            clear_privacy
+            clear_privacy,
+            scan_mail
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -4670,5 +5106,104 @@ mod tests {
     fn privacy_and_cloud_commands_smoke() {
         assert!(clear_privacy(Vec::new()).is_err());
         let _roots: Vec<CloudRoot> = scan_cloud_roots();
+    }
+
+    fn mail_fixture_mbox() -> String {
+        // 'A' is valid base64 (zero bytes): 1_400_000 chars ≈ 1.05 MB decoded.
+        let big = "A".repeat(1_400_000);
+        let mut mbox = String::new();
+        mbox.push_str("From sender@example.com Mon Nov 30 12:00:00 2026\n");
+        mbox.push_str("From: alice@example.com\nSubject: plain note\nDate: Mon, 30 Nov 2026 12:00:00 +0000\nContent-Type: text/plain\n\njust words\n>From escaped line stays in body\n");
+        mbox.push_str("From sender@example.com Mon Nov 30 12:01:00 2026\n");
+        mbox.push_str("From: bob@example.com\nSubject: the big file\nDate: Mon, 30 Nov 2026 12:01:00 +0000\nContent-Type: multipart/mixed; boundary=\"XYZ\"\n\n--XYZ\nContent-Type: text/plain\n\nsee attached\n--XYZ\nContent-Type: application/pdf; name=\"big-report.pdf\"\nContent-Disposition: attachment; filename=\"big-report.pdf\"\nContent-Transfer-Encoding: base64\n\n");
+        mbox.push_str(&big);
+        mbox.push_str("\n--XYZ--\n");
+        mbox.push_str("From sender@example.com Mon Nov 30 12:02:00 2026\n");
+        mbox.push_str("From: carol@example.com\nSubject: tiny\nDate: Mon, 30 Nov 2026 12:02:00 +0000\nContent-Type: multipart/mixed; boundary=B2\n\n--B2\nContent-Type: text/plain; name=\"small.txt\"\nContent-Transfer-Encoding: base64\n\nQUJD\n--B2--\n");
+        mbox
+    }
+
+    fn empty_mail_report() -> MailReport {
+        MailReport {
+            attachments: Vec::new(),
+            scanned_messages: 0,
+            errors: 0,
+            mailboxes: Vec::new(),
+            truncated: false,
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn mbox_scan_finds_only_large_attachments() {
+        let dir = std::env::temp_dir().join(format!("oc-test-mb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mbox = dir.join("Inbox");
+        fs::write(&mbox, mail_fixture_mbox()).unwrap();
+        let mut rep = empty_mail_report();
+        scan_mbox_file(&mbox, "Thunderbird", "Local Folders/Inbox", &mut rep);
+        assert_eq!(rep.scanned_messages, 3);
+        assert_eq!(rep.errors, 0);
+        assert_eq!(rep.attachments.len(), 1);
+        let a = &rep.attachments[0];
+        assert_eq!(a.filename, "big-report.pdf");
+        assert_eq!(a.from, "bob@example.com");
+        assert_eq!(a.subject, "the big file");
+        assert_eq!(a.mailbox, "Thunderbird");
+        assert!((a.size as i64 - 1_050_000).abs() < 1000, "size {}", a.size);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emlx_and_nested_multipart_parse() {
+        let dir = std::env::temp_dir().join(format!("oc-test-em-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let big = "A".repeat(1_400_000);
+        let mut msg = String::from("From: d@example.com\nSubject: nested\nDate: Tue\nContent-Type: multipart/mixed; boundary=OUTER\n\n--OUTER\nContent-Type: multipart/related; boundary=INNER\n\n--INNER\nContent-Type: application/zip; name=\"C:\\\\tmp\\\\deep.zip\"\nContent-Disposition: attachment; filename=\"deep.zip\"\nContent-Transfer-Encoding: base64\n\n");
+        msg.push_str(&big);
+        msg.push_str("\n--INNER--\n--OUTER--\n");
+        let emlx = dir.join("1.emlx");
+        fs::write(&emlx, format!("{}\n{msg}", msg.len())).unwrap();
+        let mut rep = empty_mail_report();
+        scan_emlx_file(&emlx, "Apple Mail", "INBOX", &mut rep);
+        assert_eq!(rep.scanned_messages, 1);
+        assert_eq!(rep.attachments.len(), 1);
+        assert_eq!(rep.attachments[0].filename, "deep.zip");
+        assert_eq!(rep.attachments[0].mailbox, "Apple Mail");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mail_edge_cases_never_crash() {
+        let mut rep = empty_mail_report();
+        scan_one_message(b"no headers here, no From line", "T", "F", &mut rep);
+        scan_one_message(b"From: x\nSubject: y\n\nbody", "T", "F", &mut rep);
+        scan_one_message(
+            b"From: x\nContent-Type: multipart/mixed\n\nno boundary anywhere",
+            "T",
+            "F",
+            &mut rep,
+        );
+        assert_eq!(rep.scanned_messages, 3);
+        assert!(rep.attachments.is_empty());
+        assert_eq!(decoded_len("QUJD", "base64"), 3);
+        assert_eq!(decoded_len("QUI=", "base64"), 2);
+        assert_eq!(decoded_len("hello", "7bit"), 5);
+        assert_eq!(clean_filename("C:\\dir\\a.pdf"), "a.pdf");
+        assert_eq!(clean_filename(""), "(unnamed)");
+        assert_eq!(
+            boundary_of("multipart/mixed; boundary=\"XYZ\"; x=1"),
+            Some("XYZ".to_string())
+        );
+        assert_eq!(boundary_of("text/plain"), None);
+        let dir = std::env::temp_dir().join(format!("oc-test-mg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut rep2 = empty_mail_report();
+        scan_mbox_file(&dir.join("missing"), "T", "F", &mut rep2);
+        assert_eq!(rep2.errors, 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
