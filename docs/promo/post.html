@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>OS Cleaner launchpad — one-click publishing</title>
+<style>
+  :root {
+    --bg: #0a0e28;
+    --card: #141a45;
+    --line: rgba(255, 255, 255, 0.12);
+    --ink: #eef0ff;
+    --muted: #9aa3c7;
+    --gold: #e8b64c;
+    --accent: #7c6cff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    background: radial-gradient(1000px 500px at 50% -10%, #1a2154 0%, var(--bg) 60%);
+    color: var(--ink);
+    min-height: 100vh;
+    padding: 40px 20px 60px;
+    line-height: 1.55;
+  }
+  .wrap { max-width: 760px; margin: 0 auto; }
+  header { text-align: center; margin-bottom: 28px; }
+  header img { width: 84px; height: 84px; border-radius: 22px; box-shadow: 0 12px 36px rgba(232, 182, 76, 0.35); }
+  h1 { font-size: 30px; margin: 14px 0 6px; letter-spacing: -0.5px; }
+  header p { color: var(--muted); margin: 0 auto; max-width: 560px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    padding: 22px 24px;
+    margin-bottom: 16px;
+  }
+  .card h2 { font-size: 18px; margin: 0 0 4px; display: flex; align-items: center; gap: 10px; }
+  .card h2 .n {
+    background: var(--gold); color: #231a05; font-size: 13px; font-weight: 800;
+    width: 24px; height: 24px; border-radius: 50%; display: inline-flex;
+    align-items: center; justify-content: center; flex: none;
+  }
+  .card p { color: var(--muted); font-size: 14px; margin: 6px 0 14px; }
+  .card p b { color: var(--ink); }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  a.big, button.big {
+    display: inline-block; text-decoration: none; cursor: pointer;
+    font: inherit; font-size: 15px; font-weight: 700;
+    color: #fff; background: linear-gradient(135deg, var(--accent), #a855f7);
+    border: none; border-radius: 12px; padding: 12px 24px;
+    box-shadow: 0 8px 22px rgba(124, 108, 255, 0.4);
+  }
+  a.big:hover, button.big:hover { filter: brightness(1.1); }
+  a.big.disabled, button.big.disabled { opacity: 0.45; pointer-events: none; }
+  button.copy {
+    font: inherit; font-size: 13px; font-weight: 600;
+    color: var(--ink); background: rgba(255, 255, 255, 0.07);
+    border: 1px solid var(--line); border-radius: 10px;
+    padding: 8px 14px; cursor: pointer;
+  }
+  button.copy:hover { border-color: var(--gold); color: var(--gold); }
+  input[type="url"] {
+    flex: 1; min-width: 240px; font: inherit; font-size: 14px;
+    color: var(--ink); background: #0d1330;
+    border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px;
+  }
+  .done { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+  .done input { width: 18px; height: 18px; accent-color: var(--gold); cursor: pointer; }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 10px; }
+  footer { text-align: center; color: var(--muted); font-size: 13px; margin-top: 24px; }
+  footer a { color: var(--gold); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <img src="../../brand/os-cleaner-icon-512.png" alt="OS Cleaner" />
+    <h1>OS Cleaner launchpad</h1>
+    <p>One click per platform: log in, review the pre-filled post, press publish. Work top to bottom — each card tracks itself.</p>
+  </header>
+
+  <div class="card">
+    <h2><span class="n">1</span> dev.to article <span class="done"><input type="checkbox" id="d1" /> done</span></h2>
+    <p>Opens the editor with <b>title, tags, cover image and full body</b> pre-filled as a draft. Just review and hit Publish.</p>
+    <div class="row"><a class="big" id="devtoBtn" href="#" target="_blank" rel="noopener">Open pre-filled dev.to editor</a></div>
+  </div>
+
+  <div class="card">
+    <h2><span class="n">2</span> X thread <span class="done"><input type="checkbox" id="d2" /> done</span></h2>
+    <p>Post <b>1 opens pre-filled</b> — publish it, then copy-paste 2–5 as replies to your own post (X can't pre-thread).</p>
+    <div class="row">
+      <a class="big" id="x1Btn" href="#" target="_blank" rel="noopener">Post 1/5 (pre-filled)</a>
+      <button class="copy" data-copy="x2">copy 2/5</button>
+      <button class="copy" data-copy="x3">copy 3/5</button>
+      <button class="copy" data-copy="x4">copy 4/5</button>
+      <button class="copy" data-copy="x5">copy 5/5</button>
+    </div>
+    <div class="hint">Attach the Smart Care screenshot to post 1. Prefer one post? <a class="big disabled" id="xAltBtn" href="#" target="_blank" rel="noopener" style="font-size:13px;padding:8px 16px">single-post version</a></div>
+  </div>
+
+  <div class="card">
+    <h2><span class="n">3</span> Hacker News <span class="done"><input type="checkbox" id="d3" /> done</span></h2>
+    <p>Show HN with <b>URL + title pre-filled</b>. Best on a weekday morning US time. Paste the first comment right after.</p>
+    <div class="row">
+      <a class="big" id="hnBtn" href="#" target="_blank" rel="noopener">Open pre-filled HN submit</a>
+      <button class="copy" data-copy="hnComment">copy first comment</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2><span class="n">4</span> Reddit <span class="done"><input type="checkbox" id="d4" /> done</span></h2>
+    <p>Paste your <b>live dev.to URL</b>, then post it as a link to r/opensource in one click. Self-post text below as backup.</p>
+    <div class="row">
+      <input type="url" id="articleUrl" placeholder="https://dev.to/yourbossdonpely/..." />
+    </div>
+    <div class="row" style="margin-top:10px">
+      <a class="big disabled" id="redditBtn" href="#" target="_blank" rel="noopener">Post link to r/opensource</a>
+      <button class="copy" data-copy="redditTitle">copy self-post title</button>
+      <button class="copy" data-copy="redditBody">copy self-post body</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2><span class="n">5</span> LinkedIn <span class="done"><input type="checkbox" id="d5" /> done</span></h2>
+    <p>One-click share of the article (uses the URL above), or paste the standalone text version.</p>
+    <div class="row">
+      <a class="big disabled" id="liBtn" href="#" target="_blank" rel="noopener">Share article on LinkedIn</a>
+      <button class="copy" data-copy="liText">copy text version</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2><span class="n">6</span> Product Hunt <span class="done"><input type="checkbox" id="d6" /> done</span></h2>
+    <p>PH has no prefill — open the maker flow and paste each field. Upload the logo + screenshots as thumbnail/gallery.</p>
+    <div class="row">
+      <a class="big" href="https://www.producthunt.com/posts/new" target="_blank" rel="noopener">Open Product Hunt</a>
+      <button class="copy" data-copy="phTagline">copy tagline</button>
+      <button class="copy" data-copy="phTopics">copy topics</button>
+      <button class="copy" data-copy="phDesc">copy description</button>
+      <button class="copy" data-copy="phComment">copy maker comment</button>
+    </div>
+  </div>
+
+  <footer>Texts live in <a href="https://github.com/yourbossdonpely/oscleaner/tree/main/docs/promo">docs/promo</a> — this page mirrors them. Check a box per finished platform.</footer>
+</div>
+
+<script>
+"use strict";
+/* ---- source texts (mirrors docs/promo/*.md) ---- */
+const DEVTO_TITLE = "OS Cleaner by Don PELY — the system cleaner that never scares you into deleting";
+const DEVTO_TAGS = ["opensource", "rust", "showdev", "productivity"];
+const DEVTO_COVER = "https://raw.githubusercontent.com/yourbossdonpely/oscleaner/main/docs/screenshots/v0.13-polish-care.png";
+const ARTICLE_BODY = `![OS Cleaner icon](https://raw.githubusercontent.com/yourbossdonpely/oscleaner/main/brand/os-cleaner-icon-512.png)
+
+Every cleanup app I tried had the same energy: big red warnings, scary numbers, and a "FIX EVERYTHING NOW" button that never quite says what it is about to destroy. So I built the opposite.
+
+**[OS Cleaner](https://github.com/yourbossdonpely/oscleaner)** is a free, MIT-licensed system cleaner and disk analyzer for **Windows, macOS, and Linux**. It answers one question — *"what is eating my disk?"* — and removes only what is genuinely waste, with evidence, your approval, and a way back.
+
+![Smart Care screen](https://raw.githubusercontent.com/yourbossdonpely/oscleaner/main/docs/screenshots/v0.13-polish-care.png)
+
+## The safety model is the whole point
+
+- **Preview → approve → recoverable action.** Deletions go to the trash first, or behind a backup with one-click restore.
+- **Never silent, never permanent.** No background deleting, no scare tactics.
+- **Guards at execution time.** Driver removal refuses anything your hardware uses; container removal refuses images a container needs; privacy clearing refuses running browsers.
+
+## What it does (v0.13, 19 modules)
+
+- **Disk Insight** — hardlink-aware scanner, sortable table, treemap, largest + oldest files
+- **My Clutter** — BLAKE3 duplicate finder and similar-image groups (perceptual hash)
+- **App Updater** — winget on Windows, Homebrew on macOS, approve-first per app
+- **Performance** — startup manager with backup-first disable, DNS flush
+- **Deep modules** — stale drivers, AppX, component store, installer orphans, leftovers, containers, downloads, cloud folders, browser privacy, mail attachments
+
+![Mail attachments screen](https://raw.githubusercontent.com/yourbossdonpely/oscleaner/main/docs/screenshots/v0.13-polish-mail.png)
+
+## Under the hood
+
+Tauri 2 + React + Rust. Every release is gated on 45 Rust unit tests, a real typechecked build, and scripted end-to-end runs that drive the actual app UI — including live removal roundtrips verified on disk. CI ships 7 installers per release: Windows setup + MSI, universal macOS DMG (Intel + Apple Silicon), Linux AppImage/DEB/RPM.
+
+## Get it
+
+- ⬇️ **[Download the latest release](https://github.com/yourbossdonpely/oscleaner/releases)** (free, unsigned builds for now — certs are the one thing on the shopping list)
+- ⭐ **[Star the repo](https://github.com/yourbossdonpely/oscleaner)** — it genuinely helps an indie project get found
+- 🐛 Issues and ideas welcome — the roadmap is public in the README
+
+Next up: beta dogfooding, signed builds, and the app stores. If you've ever lost a file to a cleaner that "knew best," this one is for you.`;
+
+const X1 = `I got tired of cleanup apps that scare you into deleting things. So I built the opposite. 🧹
+
+OS Cleaner by Don PELY — free, open-source system cleaner for Windows, macOS & Linux.
+
+Preview → approve → recoverable. Always.
+
+👇`;
+const X2 = `The safety model is the whole point:
+
+• Trash-first or backup-first, never silent delete
+• Driver removal refuses anything your hardware uses
+• Container removal refuses images in use
+• Privacy clearing refuses running browsers`;
+const X3 = `19 modules and counting:
+
+Disk Insight, duplicates, similar images, app updater (winget/brew), startup manager, drivers, AppX, containers, downloads, cloud folders, browser privacy, mail attachments…
+
+Every page its own color. Dark mode included. 🌙`;
+const X4 = `Built with Tauri 2 + React + Rust. MIT licensed.
+
+45 unit tests + scripted end-to-end runs gate every release. CI ships 7 installers: Windows setup/MSI, universal macOS DMG, Linux AppImage/DEB/RPM.`;
+const X5 = `It's live now — grab it free:
+
+⬇️ github.com/yourbossdonpely/oscleaner/releases
+
+Stars and feedback mean everything for an indie project. If a cleaner ever ate YOUR file, you'll feel seen. ⭐`;
+const XALT = `Launched: OS Cleaner by Don PELY 🧹 Free, open-source system cleaner for Win/Mac/Linux. Preview → approve → recoverable — never silent deletes. 19 modules, Tauri+Rust, MIT. github.com/yourbossdonpely/oscleaner`;
+
+const HN_TITLE = "Show HN: OS Cleaner – open-source system cleaner and disk analyzer (Tauri/Rust)";
+const HN_URL = "https://github.com/yourbossdonpely/oscleaner";
+const HN_COMMENT = `Hey HN, I built the system cleaner I always wanted. Most cleaners lead with scary numbers and a big FIX button; OS Cleaner instead does preview → approve → recoverable action (trash-first or backup-first), with guards that refuse dangerous operations (in-use drivers/images, running browsers).
+
+19 modules: disk insight, duplicates, similar images, app updater (winget/brew), startup manager, containers, privacy, mail attachments… Tauri 2 + React + Rust, MIT, 7 installers per release (Win/Mac/Linux).
+
+Happy to answer anything — especially what you'd want from a cleaner you could actually trust.`;
+
+const REDDIT_TITLE = "OS Cleaner – I built an open-source system cleaner for Win/Mac/Linux (Tauri 2 + Rust, MIT)";
+const REDDIT_BODY = `After years of cleanup apps that scare you into deleting things, I built the opposite: everything is preview → approve → recoverable (trash or backup first), and dangerous ops are refused automatically.
+
+- Disk Insight with hardlink-aware sizing, treemap, duplicates, similar images
+- App updater (winget/brew), startup manager, drivers, AppX, containers
+- Downloads, cloud folders, browser privacy, mail attachments
+- 45 unit tests + scripted end-to-end runs gate every release
+
+Free, MIT, no ads/trackers: https://github.com/yourbossdonpely/oscleaner
+Releases (Win setup+MSI, universal macOS DMG, Linux AppImage/DEB/RPM):
+https://github.com/yourbossdonpely/oscleaner/releases
+
+Feedback very welcome — what would make you trust a cleaner?`;
+
+const LI_TEXT = `I just launched OS Cleaner — a free, open-source system cleaner for Windows, macOS and Linux (Tauri 2 + Rust, MIT).
+
+Its founding rule: preview → approve → recoverable. No silent deletes, no scare tactics — plus automatic guards against dangerous operations.
+
+19 modules, 7 installers per release, gated on automated end-to-end tests:
+https://github.com/yourbossdonpely/oscleaner
+
+#opensource #rust #buildinpublic`;
+
+const PH_TAGLINE = "Open-source system cleaner for Windows, macOS & Linux";
+const PH_TOPICS = "Open Source, Developer Tools, Productivity, Mac, Windows";
+const PH_DESC = `OS Cleaner answers "what is eating my disk?" and removes only genuine waste. Preview → approve → recoverable action, always: trash-first deletes, backup-first changes, and guards that refuse dangerous operations. 19 modules across disk, apps, performance, privacy and mail. Free and MIT.`;
+const PH_COMMENT = `Hey hunters! 👋 I'm Don Pely. I built OS Cleaner because every cleaner I tried led with fear. This one shows evidence, asks first, and keeps a way back. Would love your feedback — and stars if it earns one. 🙏`;
+
+/* ---- wire buttons ---- */
+const frontMatter = '---\ntitle: "' + DEVTO_TITLE + '"\npublished: false\ntags: ' + DEVTO_TAGS.join(", ") + '\ncover_image: ' + DEVTO_COVER + '\n---\n\n';
+document.getElementById("devtoBtn").href =
+  "https://dev.to/new?prefill=" + encodeURIComponent(frontMatter + ARTICLE_BODY);
+
+document.getElementById("x1Btn").href =
+  "https://x.com/intent/post?text=" + encodeURIComponent(X1);
+const xAlt = document.getElementById("xAltBtn");
+xAlt.href = "https://x.com/intent/post?text=" + encodeURIComponent(XALT);
+xAlt.classList.remove("disabled");
+
+document.getElementById("hnBtn").href =
+  "https://news.ycombinator.com/submitlink?u=" + encodeURIComponent(HN_URL) +
+  "&t=" + encodeURIComponent(HN_TITLE);
+
+const COPIES = {
+  x2: X2, x3: X3, x4: X4, x5: X5,
+  hnComment: HN_COMMENT,
+  redditTitle: REDDIT_TITLE, redditBody: REDDIT_BODY,
+  liText: LI_TEXT,
+  phTagline: PH_TAGLINE, phTopics: PH_TOPICS, phDesc: PH_DESC, phComment: PH_COMMENT,
+};
+document.querySelectorAll("button.copy").forEach((b) => {
+  b.addEventListener("click", async () => {
+    const text = COPIES[b.dataset.copy] || "";
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (e) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    const old = b.textContent;
+    b.textContent = "copied ✓";
+    setTimeout(() => { b.textContent = old; }, 1400);
+  });
+});
+
+/* article-URL-gated buttons */
+const urlInput = document.getElementById("articleUrl");
+const redditBtn = document.getElementById("redditBtn");
+const liBtn = document.getElementById("liBtn");
+urlInput.addEventListener("input", () => {
+  const u = urlInput.value.trim();
+  const ok = /^https:\/\/dev\.to\/yourbossdonpely\/.+/.test(u);
+  redditBtn.classList.toggle("disabled", !ok);
+  liBtn.classList.toggle("disabled", !ok);
+  if (ok) {
+    redditBtn.href = "https://www.reddit.com/r/opensource/submit?url=" +
+      encodeURIComponent(u) + "&title=" + encodeURIComponent(REDDIT_TITLE);
+    liBtn.href = "https://www.linkedin.com/sharing/share-offsite/?url=" + encodeURIComponent(u);
+  }
+});
+
+/* progress checkboxes (persisted) */
+document.querySelectorAll(".done input").forEach((c) => {
+  try {
+    if (localStorage.getItem("launch-" + c.id) === "1") c.checked = true;
+    c.addEventListener("change", () => {
+      localStorage.setItem("launch-" + c.id, c.checked ? "1" : "0");
+    });
+  } catch (e) { /* file:// quirks: unchecked is fine */ }
+});
+</script>
+</body>
+</html>
