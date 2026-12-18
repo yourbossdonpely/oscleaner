@@ -6,14 +6,20 @@
 
 **Deep disk insight plus one-click care, on Windows, macOS and Linux.**
 
+[![Release](https://img.shields.io/github/v/release/yourbossdonpely/oscleaner)](https://github.com/yourbossdonpely/oscleaner/releases)
+[![Build](https://github.com/yourbossdonpely/oscleaner/actions/workflows/build.yml/badge.svg)](https://github.com/yourbossdonpely/oscleaner/actions)
 [![License: MIT](https://img.shields.io/github/license/yourbossdonpely/oscleaner)](LICENSE)
 [![Desktop app](https://img.shields.io/badge/desktop-Tauri%202%20%C2%B7%20Windows%20%7C%20macOS%20%7C%20Linux-E80FB2)](#download)
-[![Release](https://img.shields.io/github/v/release/yourbossdonpely/oscleaner)](https://github.com/yourbossdonpely/oscleaner/releases)
 [![Rust](https://img.shields.io/badge/Rust-stable-CE422B?logo=rust)](app/src-tauri/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript)](app/src/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-6-3178C6?logo=typescript)](app/src/)
+[![React](https://img.shields.io/badge/React-19-61DAFB?logo=react)](app/src/)
 
 [Download](#download) · [Screenshots](#screenshots) · [Features](#features) · [Build it yourself](#8-develop)
 
+</div>
+
+<div align="center">
+  <img src="docs/screenshots/v0.13-polish-care.png" alt="OS Cleaner Smart Care screen" width="860" />
 </div>
 
 **OS Cleaner** answers *"what is eating my disk?"* and safely removes what is
